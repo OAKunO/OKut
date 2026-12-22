@@ -9,7 +9,9 @@ mkdir -p "$output"
 codesign --verify --deep --strict "$app"
 spctl --assess --type execute "$app"
 xcrun stapler validate "$app"
-lipo "$app/Contents/MacOS/OKut" -verify_arch x86_64 arm64
+for arch in x86_64 arm64; do
+    lipo "$app/Contents/MacOS/OKut" -verify_arch "$arch"
+done
 [[ "$(cat "$app/Contents/Resources/BundledChatModel.json")" == null ]]
 version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
 name="OKut-$version-macOS-Universal.dmg"
