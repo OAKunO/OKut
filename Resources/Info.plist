@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key><string>OKut</string>
+    <key>CFBundleName</key><string>OKut</string>
+    <key>CFBundleExecutable</key><string>OKut</string>
+    <key>CFBundleIdentifier</key><string>com.oakuno.okut</string>
+    <key>CFBundleIconFile</key><string>OKut</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.11.0</string>
+    <key>CFBundleVersion</key><string>207</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>OKut 使用你选择的麦克风录音，并将录音添加到当前草稿。</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>OKut 需要读取你选择的原始素材，并在文稿文件夹中打开或保存草稿。</string>
+</dict>
+</plist>
