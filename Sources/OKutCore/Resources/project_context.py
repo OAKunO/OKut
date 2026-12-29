@@ -1,6 +1,5 @@
 """Build and read the portable AI handoff for exactly one OKut document."""
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -108,7 +107,13 @@ def refresh(document):
     if root.resolve() != root:
         raise ValueError("草稿的 AI 工作区目录不可用。")
     with (root / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
         draft = read(document, {})
         turns = read(document.with_suffix(".chat.json"), [])
         old = read(root / "上下文.json", {})
