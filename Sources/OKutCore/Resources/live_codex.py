@@ -43,7 +43,7 @@ async def run(binary, task, prompt, directory, model, effort, sandbox, schema, r
     previous = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
     proc = await asyncio.create_subprocess_exec(*args, cwd=directory, env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=16*1024*1024,
-                start_new_session=True)
+                start_new_session=os.name != "nt")
 
     async def write(message):
         proc.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
@@ -132,10 +132,10 @@ async def run(binary, task, prompt, directory, model, effort, sandbox, schema, r
         meter.reset()
         proc.stdin.close()
         with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
+            proc.terminate() if os.name == "nt" else os.killpg(proc.pid, signal.SIGTERM)
         try:
             await asyncio.wait_for(proc.wait(), 3)
         except asyncio.TimeoutError:
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.kill() if os.name == "nt" else os.killpg(proc.pid, signal.SIGKILL)
             await proc.wait()

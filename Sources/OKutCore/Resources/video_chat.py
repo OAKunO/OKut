@@ -468,7 +468,8 @@ async def request_plan(context):
 
 async def main():
     task = asyncio.current_task()
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    if os.name != "nt":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     plan = await request_plan(json.loads(Path("turn.json").read_text()))
     print(json.dumps(plan, ensure_ascii=False), flush=True)
 

@@ -30,6 +30,19 @@ PROFILES = {
 
 
 def codex_binary():
+    if os.name == "nt":
+        # Prefer the native CLI, including npm's platform-specific dependency.
+        for folder in os.get_exec_path():
+            if not Path(folder).is_absolute():
+                continue
+            direct = Path(folder, "codex.exe")
+            if direct.is_file():
+                return str(direct)
+            npm = Path(folder, "node_modules", "@openai", "codex", "node_modules", "@openai")
+            for binary in npm.glob("codex-win32-*/vendor/*-pc-windows-msvc/codex/codex.exe"):
+                if binary.is_file():
+                    return str(binary)
+        raise ValueError("未找到本机 codex.exe，请将安装目录加入 PATH。")
     for path in ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
                  "/Applications/Codex.app/Contents/Resources/codex", shutil.which("codex"),
                  "/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
@@ -77,7 +90,7 @@ async def request_model(task, prompt, directory, *, schema=None, reply=None, ima
     with tempfile.TemporaryFile() as errors:
         proc = await asyncio.create_subprocess_exec(*args, "-", cwd=directory, env=env, stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE if on_event else asyncio.subprocess.DEVNULL,
-                    stderr=errors, limit=4 * 1024 * 1024, start_new_session=True)
+                    stderr=errors, limit=4 * 1024 * 1024, start_new_session=os.name != "nt")
         async def exchange():
             if not on_event:
                 await proc.communicate(prompt.encode())
@@ -106,12 +119,12 @@ async def request_model(task, prompt, directory, *, schema=None, reply=None, ima
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.terminate() if os.name == "nt" else os.killpg(proc.pid, signal.SIGTERM)
                 try:
                     await asyncio.wait_for(proc.wait(), 3)
                 except asyncio.TimeoutError:
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.kill() if os.name == "nt" else os.killpg(proc.pid, signal.SIGKILL)
                     await proc.wait()
 
 
@@ -167,7 +180,7 @@ async def cloud_structured_request(task, prompt, schema, on_event, folder, image
         while True:
             source.write_text(json.dumps(body, ensure_ascii=False))
             proc = await asyncio.create_subprocess_exec(
-                "/usr/bin/curl", "-q", "--silent", "--no-buffer", "--globoff", "--max-time", "1200",
+                "curl.exe" if os.name == "nt" else "/usr/bin/curl", "-q", "--silent", "--no-buffer", "--globoff", "--max-time", "1200",
                 "--max-filesize", "16000000", "--header", "@-", "--data-binary", "@" + str(source),
                 "--write-out", "\nOKUT-HTTP:%{http_code}\n", base.rstrip("/") + "/responses",
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,

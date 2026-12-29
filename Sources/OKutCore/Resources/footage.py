@@ -1,6 +1,7 @@
 """One read-only model step in OKut's source-footage workflow."""
 import asyncio
 import json
+import os
 from pathlib import Path
 import signal
 import sys
@@ -39,8 +40,9 @@ message 写给用户，标明实际使用或看到的素材名称和时间；不
 
 async def main():
     task = asyncio.current_task()
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
-    packet = json.loads(Path("footage.json").read_text())
+    if os.name != "nt":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    packet = json.loads(Path("footage.json").read_text(encoding="utf-8"))
     paths = [Path(p) for p in packet.pop("images", [])]
     final = packet.get("stage") == "finish"
     prompt = (FINISH if final else REVIEW) + "\n" + json.dumps(packet, ensure_ascii=False, separators=(",", ":"))
