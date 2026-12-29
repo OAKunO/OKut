@@ -29,12 +29,31 @@ jobs:
       - name: Install FFmpeg
         run: choco install ffmpeg --yes --no-progress
       - name: Test and package
-        run: ./Windows/build.ps1
+        run: ./Windows/build.ps1 -Installer
       - uses: actions/upload-artifact@v7
         with:
           name: OKut-Windows-x64
-          path: dist/windows/OKut/
+          path: |
+            dist/windows/OKut-Windows-x64-Setup.exe
+            dist/windows/OKut-Windows-x64.zip
+            dist/windows/SHA256SUMS.txt
+          compression-level: 0
           if-no-files-found: error
+
+  test-installer:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: OKut-Windows-x64
+          path: dist/windows
+      - name: Install, launch, export and uninstall on a fresh machine
+        run: ./Windows/test-installer.ps1
 
   shared-workers:
     # Run the native regression suite once per PR revision, and on manual builds.

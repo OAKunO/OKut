@@ -1,9 +1,11 @@
+import os
 import sys
 from pathlib import Path
 
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
+from okut import __version__
 from okut.editor import Editor
 
 
@@ -26,7 +28,16 @@ QToolTip { color: #28221b; background: #fffefa; }
 """
 
 
+def use_private_ffmpeg(directory):
+    # Only the installed application and its children see the optional private tools.
+    tools = directory / "tools/ffmpeg-9.1-essentials_build/bin"
+    if all((tools / name).is_file() for name in ("ffmpeg.exe", "ffprobe.exe")):
+        os.environ["PATH"] = os.pathsep.join((str(tools), os.environ.get("PATH", "")))
+
+
 def main():
+    if getattr(sys, "frozen", False):
+        use_private_ffmpeg(Path(sys.executable).parent)
     if sys.argv[1:2] == ["--mcp"]:
         from okut.mcp import run
         if len(sys.argv) != 3 or not sys.stdin or not sys.stdout:
@@ -34,6 +45,7 @@ def main():
         return run(Path(sys.argv[2]))
     app = QApplication(sys.argv)
     app.setApplicationName("OKut")
+    app.setApplicationVersion(__version__)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))

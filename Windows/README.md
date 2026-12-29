@@ -1,6 +1,13 @@
 # OKut for Windows
 
-Windows 10 / 11 x64 桌面预览版。需要 FFmpeg 和 ffprobe，使用 `winget install --id Gyan.FFmpeg -e` 安装后，请重开终端。解压整个构建目录并运行 `OKut.exe`。本构建未签名，仅从可信来源获取。
+Windows 10 / 11 x64 桌面预览版。安装包与便携版均未签名。下载后可在 PowerShell 中执行 `Get-FileHash .\OKut-Windows-x64-Setup.exe`，将 SHA-256 与发布页提供的 `SHA256SUMS.txt` 比对。
+
+## 安装与卸载
+
+- 运行 `OKut-Windows-x64-Setup.exe`。安装器提供简体中文和英文，默认安装到当前用户的 `%LOCALAPPDATA%\Programs\OKut`，可从开始菜单打开。通过 Windows「设置 → 应用」卸载。请把项目放在独立的工作目录。
+- 导入、预览和导出需要 FFmpeg 与 ffprobe。默认选项会从 [GyanD 的 GitHub 发布页](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) 下载约 35 MB 的 FFmpeg 9.1 Essentials，核对 SHA-256 后解压到程序内的 `tools` 目录，不更改系统 PATH。
+- 如果已有可用的 FFmpeg 和 ffprobe，安装时可取消勾选下载选项。下载受限时可先用 `winget install --id Gyan.FFmpeg -e` 安装，再重新打开终端和 OKut。离线安装时，请提前准备这两个工具并将其所在的 `bin` 目录添加到 PATH。
+- 便携版 `OKut-Windows-x64.zip` 使用 PATH 中的 FFmpeg。完整解压后运行 `OKut.exe`，保留同目录下的 `_internal` 文件夹。
 
 ## 从源码运行
 
@@ -20,7 +27,9 @@ $env:QT_QPA_PLATFORM = "offscreen"
 .\Windows\build.ps1
 ```
 
-构建脚本创建独立环境，安装 PyInstaller，运行测试，生成程序并验证启动。完整压缩包位于 `dist/windows/OKut-Windows-x64.zip`。在 GitHub Actions 的 Windows editor 工作流中也可以下载整个程序文件夹。FFmpeg 由用户另行安装，便于选择编码器和更新版本。
+构建脚本创建独立环境，安装 PyInstaller，获取并校验翻译和许可文件，运行测试并验证成品。使用前需在 PATH 准备好 FFmpeg 和 ffprobe。生成的便携版位于 `dist/windows/OKut-Windows-x64.zip`。安装 [Inno Setup 6.7 或更高版本](https://jrsoftware.org/inno-setup) 后运行 `.\Windows\build.ps1 -Installer` 可同时生成安装器和校验文件。
+
+GitHub Actions 的 Windows editor 工作流在 Windows Server 2022 上构建，再由一台独立的 Windows Server 2025 虚拟机验证校验值、安装、启动、媒体导出、卸载和便携版。测试同时覆盖默认下载与使用现有 FFmpeg 两种模式。可从工作流的 `OKut-Windows-x64` 构建产物下载这三个文件。
 
 ## 剪辑与保存
 
