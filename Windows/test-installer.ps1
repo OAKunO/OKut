@@ -44,10 +44,23 @@ function Install-OKut([string]$options) {
 }
 
 function Uninstall-OKut {
-    $uninstaller = Join-Path $install "unins000.exe"
+    # Follow the command registered in Windows Settings. Inno Setup numbers
+    # uninstallers dynamically when the destination already contains files.
+    $uninstaller = (Get-ItemPropertyValue $registry -Name UninstallString).Trim('"')
+    if ((Split-Path $uninstaller -Parent) -ne $install -or
+        (Split-Path $uninstaller -Leaf) -notmatch '^unins[0-9]+\.exe$') {
+        throw "Unexpected uninstall entry: $uninstaller"
+    }
+    Write-Host "Uninstalling with $uninstaller"
     $log = Join-Path $stage "uninstaller.log"
     Invoke-OKutCheck $uninstaller "$flags /LOG=`"$log`""
+    # Its temporary child process can still be removing the original executable.
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while ((Test-Path -LiteralPath $uninstaller) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
     if ((Test-Path "$install/OKut.exe") -or (Test-Path $shortcut) -or (Test-Path $registry) -or
+        (Test-Path -LiteralPath $uninstaller) -or
         (Test-Path "$privateTools/ffmpeg.exe") -or (Test-Path "$install/_internal/python313.dll")) {
         throw "Uninstall left installed files or registration behind."
     }
