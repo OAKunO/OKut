@@ -30,8 +30,14 @@ function Install-OKut([string]$options) {
         throw "Missing Start Menu shortcut or per-user uninstall entry."
     }
     $exe = Join-Path $install "OKut.exe"
-    $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
-    if ($target -ne $exe) { throw "Wrong Start Menu target $target." }
+    # WScript.Shell.TargetPath loses non-ANSI characters on an English runner.
+    $shell = New-Object -ComObject Shell.Application
+    $menu = $shell.NameSpace([Environment]::GetFolderPath("Programs"))
+    $target = $menu.ParseName("OKut.lnk").GetLink.Path
+    Write-Host "Start Menu target: $target"
+    if ($target -ne $exe -or -not (Test-Path -LiteralPath $target)) {
+        throw "Expected Start Menu target $exe, got $target."
+    }
     if ((Get-FileHash $exe).Hash -ne (Get-FileHash "$stage/portable/OKut/OKut.exe").Hash) {
         throw "The installed editor differs from the tested portable binary."
     }
