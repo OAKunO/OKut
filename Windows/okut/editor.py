@@ -12,15 +12,15 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from . import draft as model
+from . import draft as model, editing
 from .draft import SCALE, canvas, duration, media_path
 from .inspector import Inspector, find_clip
+from .library import MEDIA, inspect_media, preview_media
 from .mcp import locked, revision
 from .preview import Preview, render_movie
 from .render import probe
 from .timeline import Timeline
 
-MEDIA = "素材 (*.mp4 *.mov *.m4v *.mkv *.webm *.avi *.mp3 *.wav *.aac *.m4a *.ogg *.flac *.png *.jpg *.jpeg *.bmp *.webp)"
 DRAFT = "OKut 草稿 (*.json)"
 
 
@@ -58,7 +58,45 @@ class Editor(QMainWindow):
         self.settings = QSettings("OKut", "Windows")
         self.model_options = {}
         self._build_ui()
+        self.commands = [w for w in self.findChildren(QPushButton) if not w.shortcut().isEmpty()]
+        self.defaults = [w.shortcut() for w in self.commands]
+        for command in self.commands:
+            key = self.settings.value("keys/" + command.text())
+            if key:
+                self._bind(command, QKeySequence(key))
         self._reset(model.new_draft())
+
+    def _bind(self, button, key):
+        button.setShortcut(key)
+        button.setToolTip(f"{button.text()}  {key.toString()}")
+
+    def shortcuts(self):
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QKeySequenceEdit
+        dialog = QDialog(self)
+        dialog.setWindowTitle("自定义快捷键")
+        form = QFormLayout(dialog)
+        fields = []
+        for command in self.commands:
+            field = QKeySequenceEdit(command.shortcut())
+            field.setMaximumSequenceLength(1)
+            fields.append(field)
+            form.addRow(command.text(), field)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        def restore():
+            for field, key in zip(fields, self.defaults):
+                field.setKeySequence(key)
+        buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(restore)
+        form.addRow(buttons)
+        if dialog.exec():
+            keys = [field.keySequence().toString() for field in fields]
+            if "" in keys or len(set(keys)) < len(keys) or set(keys).intersection({"Ctrl+C", "Ctrl+V", "Home", "End", "Esc"}):
+                self.warning("快捷键不能为空、重复或与复制、粘贴、首尾定位、退出全屏冲突。")
+                return
+            for command, key in zip(self.commands, keys):
+                self.settings.setValue("keys/" + command.text(), key)
+                self._bind(command, QKeySequence(key))
 
     def _build_ui(self):
         widget = QWidget()
@@ -80,7 +118,10 @@ class Editor(QMainWindow):
         panels = QSplitter(Qt.Horizontal)
         vertical.addWidget(panels)
         left = panel(panels, "素材库")
-        button(left, "＋  导入素材", self.import_dialog, "Ctrl+I", True)
+        row = QHBoxLayout()
+        left.addLayout(row)
+        button(row, "＋  导入素材", self.import_dialog, "Ctrl+I", True)
+        button(row, "导入文件夹", self.import_folder)
         self.library = QListWidget()
         self.library.setWordWrap(True)
         self.library.setTextElideMode(Qt.ElideMiddle)
@@ -90,7 +131,10 @@ class Editor(QMainWindow):
         left.addLayout(row)
         button(row, "追加到末尾", self.place)
         button(row, "放在播放头", lambda: self.place(self.snap()))
-        button(left, "重新链接素材", self.relink)
+        row = QHBoxLayout()
+        left.addLayout(row)
+        button(row, "预览素材", self.source_preview)
+        button(row, "重新链接", self.relink)
 
         center = panel(panels, "预览")
         self.preview = Preview()
@@ -98,13 +142,16 @@ class Editor(QMainWindow):
         tools = QHBoxLayout()
         center.addLayout(tools)
         self.play = button(tools, "播放", self.toggle, "Space", True)
-        self.preview.playing.connect(lambda playing: self.play.setText("暂停" if playing else "播放"))
+        self.preview.playing.connect(self.playback_changed)
         self.preview.moved.connect(self.move)
         self.preview.error.connect(self.warning)
         button(tools, "上一帧", lambda: self.step(-1), "Left")
         button(tools, "下一帧", lambda: self.step(1), "Right")
         self.clock = QLabel()
         tools.addWidget(self.clock, 1, Qt.AlignRight)
+        button(tools, "全屏", self.fullscreen, "F11")
+        self.panels, self.vertical = panels, vertical
+        QShortcut(QKeySequence("Escape"), self, activated=lambda: self.isFullScreen() and self.fullscreen())
 
         right = panel(panels, "检查器")
         self.inspector = Inspector()
@@ -120,8 +167,8 @@ class Editor(QMainWindow):
         bottom.insertLayout(1, tools)
         self.undo = button(tools, "撤销", lambda: self.restore(self.past, self.future), "Ctrl+Z")
         self.redo = button(tools, "重做", lambda: self.restore(self.future, self.past), "Ctrl+Y")
-        self.split = button(tools, "分割", lambda: self.change(model.split_clip, self.selected, self.ticks), "Ctrl+B")
-        self.remove = button(tools, "删除", lambda: self.change(model.remove_clip, self.selected), "Delete")
+        self.split = button(tools, "分割", lambda: self.change(editing.split, self.timeline.selection, self.snap()), "Ctrl+B")
+        self.remove = button(tools, "删除", lambda: self.change(editing.remove, self.timeline.selection), "Delete")
         button(tools, "＋  字幕", self.caption, "Ctrl+T")
         tools.addStretch()
         tools.addWidget(QLabel("缩放"))
@@ -136,12 +183,14 @@ class Editor(QMainWindow):
         zoom.valueChanged.connect(self.timeline.set_zoom)
         vertical.setSizes([455, 265])
         vertical.setChildrenCollapsible(False)
+        editing.attach(self)
         ai = self.menuBar().addMenu("AI 与音效")
         for name, method in [("剪辑助手", "chat"), ("生成 AI 视频", "generate"),
                              ("添加音效", "sound"), ("模型配置", "settings")]:
             ai.addAction(name, lambda checked=False, key=method: self.ai(key))
         self.recent = self.menuBar().addMenu("最近打开")
         self.recent.aboutToShow.connect(self._recent)
+        self.menuBar().addAction("快捷键", self.shortcuts)
         speech = self.menuBar().addMenu("口播与字幕")
         for label, name in [("识别字幕", "transcribe"), ("智能剪口播", "speech_cut"),
                             ("导入 SRT", "import_srt"), ("导出 SRT", "export_srt")]:
@@ -217,7 +266,8 @@ class Editor(QMainWindow):
     def select(self, clip_id):
         self.selected = clip_id
         self.inspector.select(self.draft, clip_id)
-        for control in (self.split, self.remove, self.effects):
+        self.split.setEnabled(bool(self.total))
+        for control in (self.remove, self.effects):
             control.setEnabled(bool(clip_id))
 
     def move(self, ticks):
@@ -235,6 +285,11 @@ class Editor(QMainWindow):
 
     def step(self, direction):
         self.seek(self.snap() + direction * self.frame)
+
+    def playback_changed(self, playing):
+        key = self.play.shortcut()
+        self.play.setText("暂停" if playing else "播放")
+        self._bind(self.play, key)
 
     def toggle(self):
         try:
@@ -345,18 +400,48 @@ class Editor(QMainWindow):
         else:
             event.ignore()
 
+    def fullscreen(self):
+        leave = self.isFullScreen()
+        for widget in (self.panels.widget(0), self.panels.widget(2), self.vertical.widget(1), self.menuBar()):
+            widget.setVisible(leave)
+        if leave:
+            self.showMaximized() if self.was_maximized else self.showNormal()
+        else:
+            self.was_maximized = self.isMaximized()
+            self.showFullScreen()
+
+    def source_preview(self):
+        item = self.library.currentItem()
+        if item:
+            self.preview.player.pause()
+            media = self.media[item.data(Qt.UserRole)]
+            try:
+                preview_media(self, media_path(media, self.root), media.get("mediaKind", "video"))
+            except (ValueError, OSError) as exc:
+                self.warning(exc)
+
+    def import_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "导入文件夹", str(self.root))
+        if folder:
+            self.import_media([Path(folder)])
+
     def import_dialog(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "导入素材", str(self.root), MEDIA)
         if paths:
             self.import_media([Path(p) for p in paths])
 
     def import_media(self, paths, place=False):
+        files = inspect_media(self, paths)
+        if not files:
+            return
+
         def add(draft):
             clip = None
-            for path in paths:
-                media = model.add_media(draft, path, probe(path))
-                if place:
-                    clip = model.append_clip(draft, media["id"], self.snap())
+            first_import = not draft["media"]
+            for path, info in files:
+                media = model.add_media(draft, path, info)
+                if place or (first_import and not clip):
+                    clip = model.append_clip(draft, media["id"], self.snap() if place else None)
             return clip
 
         current = self.library.count()

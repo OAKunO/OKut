@@ -1,11 +1,13 @@
 """Translate OKut picture properties to FFmpeg filters on the fitted image."""
 
+from hashlib import sha256
 from math import cos, radians, sin
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QFont, QImage, QPainter, QPainterPath, QPolygonF
 
 from .draft import SCALE
+from .lut import write_cube
 from .effects import _channels, channel, expression, picture_defaults, sample, sample_times
 
 
@@ -135,6 +137,28 @@ def picture_filter(filters, source, path, layer, picture, media, clip, size, rat
     chain = [f"scale={w}:{h}", "setsar=1"]
     if stop and media.get("mediaKind") == "image" and any(p["keys"] for p in _channels(settings)):
         chain += ["loop=loop=-1:size=1", f"settb=1/{SCALE}", f"setpts=N*{step}", f"trim=end_frame={end-start}"]
+    grade = settings.get("color", {})
+    lut = grade.get("lut")
+    if lut and grade.get("enabled", True):
+        # Generated ASCII filenames are resolved in the private work folder.
+        # The same LUT can be reused while scrubbing between preview frames.
+        name = sha256(repr(lut).encode()).hexdigest() + ".cube"
+        if not (path / name).exists():
+            write_cube(path / name, lut)
+        amount = grade.get("parameters", {}).get("lutIntensity", channel(100))
+        value = sample(amount, tick) / 100
+        if stop and amount["keys"]:
+            weight = expression([(t/SCALE, sample(amount,t)/100) for t in sample_times([amount], stop)], "T")
+            mix = f"all_expr='A+(B-A)*clip({weight},0,1)'"
+        else:
+            mix = f"all_mode=normal:all_opacity={max(0,min(1,value))}"
+        filters += [picture + ",".join(chain) + f",format=gbrap,split[lutIn{layer}][original{layer}]",
+                    f"[lutIn{layer}]lut3d=file={name}:interp=tetrahedral[graded{layer}]"]
+        if stop and amount["keys"]:
+            picture = f"[original{layer}][graded{layer}]"
+        else:
+            picture = f"[graded{layer}][original{layer}]"
+        chain = [f"blend={mix}"]
     chain.extend(_grade(settings, tick, stop))
     chain.append("format=yuva444p")
     mask_path = path / f"mask{layer}.png"

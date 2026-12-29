@@ -44,13 +44,17 @@ class Timeline(QAbstractScrollArea):
         self._rows = []
         self._frame = 2000
         self._drag = None
+        self.selection = set()
+        self.snapping = False
         self._scrubbing = False
 
     def set_project(self, draft: dict, selected_id: str | None):
-        self._selected = selected_id
+        self.selection = {selected_id} if selected_id else set()
         self._media = {m["id"]: m for m in draft["media"]}
         self._rows = [(t, TEXT if t.get("isTextTrack") else VIDEO) for t in draft["tracks"]]
         self._rows.extend((t, AUDIO) for t in draft.get("audioTracks", []))
+        self._edges = sorted({item["position"] + offset for track, _ in self._rows
+                              for item in track["placements"] for offset in (0, item["clip"]["duration"])})
         self._length = duration(draft)
         self._frame = canvas(draft)["frameTicks"]
         self._drag = None
@@ -106,6 +110,20 @@ class Timeline(QAbstractScrollArea):
     def _snap(self, ticks):
         return (ticks + self._frame // 2) // self._frame * self._frame
 
+    def _magnet(self, ticks, edges=()):
+        if self.snapping:
+            offsets = []
+            for edge in edges or (0,):
+                pos = ticks + edge
+                i = bisect_right(self._edges, pos)
+                near = self._edges[max(0, i-2):i+2]
+                offsets.extend(t - pos for t in near if t not in edges)
+                if edges:
+                    offsets.append(self._playhead - pos)
+            if offsets and abs(delta := min(offsets, key=abs)) * self._zoom <= 7 * SCALE:
+                ticks += delta
+        return self._snap(ticks)
+
     def _item_index(self, items, x):
         # Hit testing uses the same rounded pixel boundaries as painting.
         return bisect_right(items, x, key=lambda item: self._x(item["position"])) - 1
@@ -149,7 +167,8 @@ class Timeline(QAbstractScrollArea):
                 rect = QRect(max(HEADER, left), y + 4, min(w, right) - max(HEADER, left), ROW - 8)
                 if rect.isEmpty():
                     continue
-                active = self._selected == clip["id"]
+                active = clip["id"] in self.selection
+                fill, ink = ("#dceafa", "#275785") if self._media[clip["mediaID"]].get("compoundContents") else colors[1:]
                 if rect.width() < 4:
                     p.fillRect(rect, QColor(ink))
                     continue
@@ -218,7 +237,10 @@ class Timeline(QAbstractScrollArea):
         media = self._media[clip["mediaID"]]
         still = media.get("mediaKind") in ("text", "image", "aiPlaceholder")
         pos, start, length = item["position"], clip["start"], clip["duration"]
-        delta = self._snap(round((x - self._drag.origin) * SCALE / self._zoom))
+        if x == self._drag.origin:
+            return pos, start, length
+        edges = (pos, pos + length) if action == "move" else (pos if action == "left" else pos + length,)
+        delta = self._magnet(round((x - self._drag.origin) * SCALE / self._zoom), edges)
         minimum = min(length, self._frame)
         if action == "left":
             lower = -pos if still else max(-pos, timeline_offset(clip, media["start"] - start))
@@ -236,7 +258,7 @@ class Timeline(QAbstractScrollArea):
         return max(0, pos + delta), start, length
 
     def _seek(self, x):
-        self.seeked.emit(min(self._length, max(0, self._snap(self._ticks(x)))))
+        self.seeked.emit(min(self._length, max(0, self._magnet(self._ticks(x)))))
 
     def mousePressEvent(self, event):
         point = event.position().toPoint()
@@ -245,8 +267,14 @@ class Timeline(QAbstractScrollArea):
         item, action = self._hit(point)
         if item:
             clip = item["clip"]
-            self._selected = clip["id"]
-            self.selected.emit(self._selected)
+            ident = clip["id"]
+            if event.modifiers() & Qt.ControlModifier:
+                self.selection.symmetric_difference_update({ident})
+                self.selected.emit(ident if ident in self.selection else next(iter(self.selection), ""))
+                self.viewport().update()
+                return
+            self.selection = {ident}
+            self.selected.emit(ident)
             self._drag = _Drag(item, action, point.x(), (item["position"], clip["start"], clip["duration"]))
             self.viewport().update()
         else:

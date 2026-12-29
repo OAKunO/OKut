@@ -1,15 +1,17 @@
 """Native OKut clip channels and keyframe editor."""
 
 from copy import deepcopy
+from pathlib import Path
 
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QLineEdit, QListWidget, QPushButton, QSpinBox, QTabWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QLineEdit, QListWidget, QMessageBox, QPushButton, QSpinBox, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
 from .draft import SCALE, _linked, _source, canvas
 from .effects import channel, picture_defaults, sample, set_speed, validate_effects
+from .lut import read_cube
 
 
 class EffectsDialog(QDialog):
@@ -131,6 +133,27 @@ class EffectsDialog(QDialog):
             else:
                 self.field(label, prop, "base", 0, 0 if 11 <= i < 15 else -100, 100).setEnabled(not prop["keys"])
 
+        self.tab("LUT")
+        filename = QLineEdit(grade.get("lut", {}).get("name", ""), readOnly=True)
+        self.form.addRow("当前色表", filename)
+        def import_lut():
+            name, _ = QFileDialog.getOpenFileName(self, "导入色表", "", "3D LUT (*.cube)")
+            if name:
+                try:
+                    grade["lut"] = read_cube(Path(name))
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "无法导入 LUT", str(exc))
+                    return
+                filename.setText(grade["lut"]["name"])
+        def remove_lut():
+            grade.pop("lut", None)
+            filename.clear()
+        for title, action in (("导入色表", import_lut), ("移除色表", remove_lut)):
+            button = QPushButton(title)
+            button.clicked.connect(action)
+            self.form.addRow(button)
+        self.animated("LUT 强度", grade["parameters"].setdefault("lutIntensity", channel(100)), 0, 100, " %")
+
         self.tab("抠像")
         chroma = p.setdefault("chromaKey", {"enabled": False, "color": {"red": 0, "green": 1, "blue": 0},
                                           "tolerance": .12, "feather": .1})
@@ -174,7 +197,7 @@ class EffectsDialog(QDialog):
                 if "color" in p:
                     existing = original.get("color", {}).get("parameters", {})
                     grade["parameters"] = {k: v for k, v in grade["parameters"].items()
-                                           if k in existing or v != channel(0)}
+                                           if k in existing or v != channel(100 if k == "lutIntensity" else 0)}
                 self.clip["videoAdjustments"] = p
         self.commit.append(apply_picture)
 

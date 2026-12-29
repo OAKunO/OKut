@@ -8,13 +8,14 @@ import unicodedata
 from bisect import bisect_right
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
+    QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QVBoxLayout,
 )
 
 from .draft import SCALE, _id, _linked, _track, add_text, canvas, duration, placements
@@ -314,11 +315,45 @@ def _options(parent, selected, cut):
     return single.isChecked(), action == 2, Path(python), Path(model), hints.text().strip()
 
 
-def _review(parent, cues, cut, by_line):
+def _match_reference(texts, reference):
+    """Ignore formatting and prefer the last complete take when words repeat."""
+    def normalize(text):
+        return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+
+    parts = [normalize(text) for text in texts]
+    transcript, manuscript = "".join(parts), normalize(reference)
+    if not manuscript:
+        raise ValueError("请先粘贴参考稿。")
+    matcher = SequenceMatcher(None, transcript[::-1], manuscript[::-1], autojunk=len(manuscript) > 10000)
+    marks = bytearray(len(transcript))
+    for a, _, n in matcher.get_matching_blocks():
+        end = len(transcript) - a
+        marks[end-n:end] = bytes([1]) * n
+    selected, offset = set(), 0
+    for i, part in enumerate(parts):
+        if part and sum(marks[offset:offset+len(part)]) * 2 >= len(part):
+            selected.add(i)
+        offset += len(part)
+    if not selected:
+        raise ValueError("没有找到匹配的口播，保留原勾选。")
+    return selected, sum(marks), len(manuscript)
+
+
+def _review(parent, cues, cut, by_line, manuscript="", preselect=False):
     dialog = QDialog(parent)
     dialog.setWindowTitle("裁切口播" if cut else "校对字幕")
     dialog.resize(780, 460)
     box = QVBoxLayout(dialog)
+    reference = QPlainTextEdit(placeholderText="可选，粘贴参考稿后按文字匹配。重复录制时优先保留后一次。")
+    reference.setPlainText(manuscript)
+    reference.setFixedHeight(74)
+    box.addWidget(reference)
+    row = QHBoxLayout()
+    match = QPushButton("按参考稿选句" if by_line else "按参考稿选字")
+    status = QLabel("本地匹配不改写原文，请核对保留范围。")
+    row.addWidget(match)
+    row.addWidget(status, 1)
+    box.addLayout(row)
     box.addWidget(QLabel("勾选要保留的内容，双击改字。按住 Shift 连选，鼠标悬停查看时间。"))
     grid = QListWidget()
     if not by_line:
@@ -333,6 +368,21 @@ def _review(parent, cues, cut, by_line):
         item.setFlags(item.flags() | Qt.ItemIsEditable | Qt.ItemIsUserCheckable)
         item.setCheckState(Qt.Checked)
     box.addWidget(grid)
+
+    def align():
+        try:
+            texts = [grid.item(i).text() for i in range(grid.count())]
+            selected, count, total = _match_reference(texts, reference.toPlainText())
+        except ValueError as error:
+            status.setText(str(error))
+            return
+        for i in range(grid.count()):
+            grid.item(i).setCheckState(Qt.Checked if i in selected else Qt.Unchecked)
+        status.setText(f"匹配参考稿 {count} / {total} 字，请核对保留范围。")
+
+    match.clicked.connect(align)
+    if preselect:
+        align()
     tools = QHBoxLayout()
     for label, checked in (("保留选中", Qt.Checked), ("去掉选中", Qt.Unchecked)):
         button = QPushButton(label)
@@ -361,10 +411,10 @@ def _review(parent, cues, cut, by_line):
     for i, cue in enumerate(cues):
         cue.text = grid.item(i).text()
         cue.keep = grid.item(i).checkState() == Qt.Checked and bool(cue.text.strip())
-    return trim.isChecked(), titles.isChecked()
+    return trim.isChecked(), titles.isChecked(), reference.toPlainText().strip()
 
 
-def _speech(parent, draft, root, clip_id, cut):
+def _speech(parent, draft, root, clip_id, cut, manuscript=None):
     group = _linked(draft, clip_id) if clip_id else []
     audio = next((p for t, p in group if "sourceVideoTrackID" in t or p["clip"].get("embeddedAudio")), None)
     options = _options(parent, audio is not None, cut)
@@ -389,10 +439,14 @@ def _speech(parent, draft, root, clip_id, cut):
         cues = _recognize(parent, mix, root, python, model, hints, cut)
     if not cues:
         return
-    choice = _review(parent, cues, cut, by_line)
+    choice = _review(parent, cues, cut, by_line, manuscript or draft.get("captionManuscript", ""), bool(manuscript))
     if not choice:
         return
-    trim, titles = choice
+    trim, titles, reference = choice
+    if reference:
+        draft["captionManuscript"] = reference
+    else:
+        draft.pop("captionManuscript", None)
     ranges = [(0, length)]
     if cut:
         ranges = _spans(cues, length, canvas(draft)["frameTicks"], trim)
@@ -407,5 +461,5 @@ def transcribe(parent, draft, root, clip_id=None):
     return _speech(parent, draft, root, clip_id, False)
 
 
-def speech_cut(parent, draft, root, clip_id=None):
-    return _speech(parent, draft, root, clip_id, True)
+def speech_cut(parent, draft, root, clip_id=None, manuscript=None):
+    return _speech(parent, draft, root, clip_id, True, manuscript)

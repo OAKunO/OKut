@@ -9,11 +9,12 @@ from pathlib import Path
 from urllib.parse import unquote
 from uuid import NAMESPACE_URL, uuid5
 
+from . import keyframes
 from .draft import (
     SCALE, add_media, add_text, append_clip, canvas, duration, edit_clip, load_draft,
     placements, remove_clip, save_draft, split_clip,
 )
-from .effects import channel, picture_defaults, set_speed, source_offset
+from .effects import channel, picture_defaults, sample, set_speed, source_offset
 
 
 def revision(path: Path) -> str:
@@ -43,28 +44,39 @@ def _object(fields, required=()):
     return {"type": "object", "properties": fields, "required": list(required), "additionalProperties": False}
 
 
+def _number(lo, hi):
+    return {"type": "number", "minimum": lo, "maximum": hi}
+
+
 STRING = {"type": "string"}
 FRAME = {"type": "integer", "minimum": 0, "maximum": 100_000_000}
 LENGTH = {**FRAME, "minimum": 1}
 QUERY = {"query": STRING, "offset": FRAME, "limit": {**LENGTH, "maximum": 200}}
 TIMING = {"startFrame": FRAME, "durationFrames": LENGTH}
 CLIP = {"clipId": STRING}
+KEY = {**CLIP, "frame": FRAME, "property": {"type": "string", "enum": keyframes.PROPERTIES}}
+BEZIER = _object({k: _number(0, 1) if k[0] == "x" else _number(-4, 4) for k in keyframes.CONTROLS},
+                 keyframes.CONTROLS)
+POINT = {"x": _number(-100000, 100000), "y": _number(-100000, 100000)}
 TEXT = _object({"content": STRING, "fontSize": {"type": "integer", "minimum": 6, "maximum": 1000},
+                **POINT, "opacity": _number(0, 100), "scale": _number(1, 500),
                 "fontFamily": STRING, "shadow": {"type": "boolean"}, "bold": {"type": "boolean"}})
 PROPERTIES = _object({
     "text": TEXT,
-    "audio": _object({"volume": {"type": "number", "minimum": 0, "maximum": 10**2.5},
-                      "fadeInFrames": FRAME, "fadeOutFrames": FRAME}),
-    "video": _object({key: {"type": "number", "minimum": low, "maximum": high}
-                      for key, low, high in (("scaleWidth", 1, 500), ("scaleHeight", 1, 500),
-                                             ("x", -100000, 100000), ("y", -100000, 100000),
-                                             ("rotation", -3600, 3600), ("opacity", 0, 100))}),
-    "speed": _object({"rate": {"type": "number", "minimum": 0.1, "maximum": 10}}, ("rate",)),
+    "audio": _object({"volume": _number(0, 10**2.5), "volumeDB": _number(-1000, 50),
+                      "fadeInFrames": FRAME, "fadeOutFrames": FRAME, "reset": {"type": "boolean"}}),
+    "video": _object({**POINT, "scaleWidth": _number(1, 500), "scaleHeight": _number(1, 500),
+                      "rotation": _number(-3600, 3600), "opacity": _number(0, 100), "blur": _number(0, 100),
+                      "radius": _number(0, 8192), "lockAspectRatio": {"type": "boolean"}}),
+    "perspective": _object({key: _number(-85, 85) for key in keyframes.AXES}),
+    "color": _object({key: _number(-100 if i < 12 else 0, 100) for i, key in enumerate(keyframes.GRADES)}),
+    "speed": _object({"rate": _number(0.1, 10)}, ("rate",)),
 })
 READ = {
     "search_tools": ("按名称或关键词搜索可用工具", {"query": STRING}, ()),
     "get_project": ("读取当前草稿、素材与多轨时间线", {}, ()),
-    "get_clip": ("读取片段详情", CLIP, ("clipId",)),
+    "get_clip": ("读取片段与局部帧属性", {**CLIP, "frame": FRAME}, ("clipId",)),
+    "get_caption_timing": ("查询逐字字幕时间", {"startFrame": FRAME, "endFrameExclusive": FRAME, "query": STRING}, ()),
     "search_media": ("搜索草稿素材", QUERY, ()),
     "list_sound_effects": ("搜索音效", QUERY, ()),
 }
@@ -77,7 +89,14 @@ EDIT = {
                             "sourceOutFrameExclusive": LENGTH} if key == "video" else {}),
                         "properties": PROPERTIES}, ())
        for key, title in (("video", "视频"), ("audio", "音频"), ("image", "图片"), ("sound_effect", "音效"))},
-    "set_clip_properties": ("调整文字、画面、音量、速度", {**CLIP, "properties": PROPERTIES}, ("clipId", "properties")),
+    "set_clip_properties": ("调整文字、画面、音量、速度。frame 为片段内帧号。",
+                            {**CLIP, "frame": FRAME, "properties": PROPERTIES}, ("clipId", "properties")),
+    "set_keyframe": ("在片段内帧号处添加或删除关键帧",
+                     {**KEY, "property": {"type": "string", "enum": (*keyframes.PROPERTIES, "color")},
+                      "enabled": {"type": "boolean"}}, tuple(KEY)),
+    "set_keyframe_curve": ("设置两个相邻关键帧之间的曲线",
+                           {**KEY, "endFrame": FRAME, "bezier": BEZIER,
+                            "preset": {"type": "string", "enum": tuple(keyframes.PRESETS)}}, (*KEY, "endFrame")),
     "move_clip": ("同轨移动片段", {**CLIP, "startFrame": FRAME}, ("clipId", "startFrame")),
     "trim_clip": ("裁切片段边界", {**CLIP, "targetFrame": FRAME, "edge": {"type": "string", "enum": ["leading", "trailing"]}},
                   ("clipId", "targetFrame", "edge")),
@@ -153,16 +172,65 @@ def _clip(track, item, step):
     start = item["position"]
     end = start + clip["duration"]
     return {"id": clip["id"], "trackId": track["id"], "kind": _kind(track), "mediaId": clip["mediaID"],
+            "name": clip.get("textStyle", {}).get("content") or clip.get("aiTitle", ""),
             "startFrame": start // step, "endFrameExclusive": (end + step - 1) // step, "startTicks": start,
             "endTicks": end, "sourceStartTicks": clip["start"], "durationTicks": clip["duration"],
             "sourceDurationTicks": clip.get("speed", {}).get("sourceDuration", clip["duration"])}
+
+
+def _captions(draft, args, step):
+    start = args.get("startFrame", 0) * step
+    end = args["endFrameExclusive"] * step if "endFrameExclusive" in args else duration(draft)
+    if start > end:
+        raise ValueError("字幕查询范围无效")
+    query = args.get("query", "").casefold()
+    for track, item in placements(draft):
+        pos = item["position"]
+        style = item["clip"].get("textStyle", {})
+        timing = style.get("captionTiming")
+        if not timing or pos >= end or pos + item["clip"]["duration"] <= start:
+            continue
+        text = timing["text"]
+        if query not in text.casefold() and query not in style["content"].casefold():
+            continue
+        units = []
+        for unit in timing["units"]:
+            a, b = pos + unit["start"], pos + unit["end"]
+            index = unit["characterOffset"]
+            units.append({"text": unit.get("display") or text[index:index+1], "characterOffset": index,
+                          "startTicks": a, "endTicks": b, "startFrame": a // step,
+                          "endFrameExclusive": (b + step - 1) // step, "sourceStartTicks": unit["sourceStart"],
+                          "sourceEndTicks": unit["sourceEnd"], "spoken": unit.get("spoken")})
+        yield {**_clip(track, item, step), "clipId": item["clip"]["id"], "content": style["content"],
+               "timingText": text, "timingMatchesContent": style["content"] == text, "units": units,
+               "estimated": timing.get("estimated", True), "sourceMediaId": timing.get("audioMediaID"),
+               "sourceClipId": timing.get("audioClipID"), "sourceClock": "media" if timing.get("audioMediaID") else "originalMix"}
+
+
+def _describe(track, item, step, frame=0):
+    clip = item["clip"]
+    if frame * step >= clip["duration"]:
+        raise ValueError("帧号超出片段范围")
+    info = _clip(track, item, step)
+    if _kind(track) == "video":
+        video = {**picture_defaults(), **clip.get("videoAdjustments", {})}
+        opacity = video.get("opacity", channel(100))
+        video["opacity"] = {**opacity, "value": max(0, min(100, sample(opacity, frame * step)))}
+        info["video"] = video
+    elif _kind(track) == "audio":
+        info["audio"] = clip.get("audio", {"volume": channel(1)})
+    else:
+        info["text"] = clip["textStyle"]
+    return info
 
 
 def _read(draft, name, args):
     step = canvas(draft)["frameTicks"]
     if name == "get_clip":
         track, item = _find(draft, args["clipId"])
-        return {**_clip(track, item, step), "clip": item["clip"]}
+        return _describe(track, item, step, args.get("frame", 0))
+    if name == "get_caption_timing":
+        return {"captions": list(_captions(draft, args, step))}
     media = [_media(m) for m in draft["media"] if m.get("mediaKind") != "text"]
     if name == "get_project":
         return {"name": draft["name"], "canvas": canvas(draft), "ticksPerSecond": SCALE, "media": media,
@@ -192,22 +260,30 @@ def _import(draft, root, raw):
     return add_media(draft, path, probe(path))
 
 
-def _properties(draft, ident, fields):
+def _properties(draft, ident, fields, tick=0):
     track, item = _find(draft, ident)
-    kind = _kind(track)
-    if fields.keys() - {kind, "speed"} or ("speed" in fields and kind == "text"):
-        raise ValueError("属性与片段类型不匹配")
-    if "speed" in fields:
-        set_speed(draft, ident, fields["speed"]["rate"])
-    clip = item["clip"]
+    kind, clip = _kind(track), item["clip"]
+    extra = {"perspective", "color"} if kind == "video" else set()
+    if not fields or not all(fields.values()) or fields.keys() - {kind, "speed"} - extra or tick >= clip["duration"]:
+        raise ValueError("片段属性无效或帧号超出范围")
     if "text" in fields:
+        style = clip["textStyle"]
         for key, value in fields["text"].items():
-            clip["textStyle"]["boldEnabled" if key == "bold" else key] = value
+            if key in ("x", "y", "scale"):
+                pos = style.setdefault("placement", {"x": 0, "y": 0, "scale": 100})
+                pos[key] = -value if key == "y" else value
+            else:
+                style[{"bold": "boldEnabled", "opacity": "opacityAmount"}.get(key, key)] = value
     if "audio" in fields:
-        audio = clip.setdefault("audio", {"volume": channel(1)})
         props = fields["audio"]
-        if "volume" in props:
-            audio["volume"] = channel(props["volume"])
+        if props.get("reset"):
+            clip.pop("audio", None)
+        audio = clip.setdefault("audio", {"volume": channel(1)})
+        if "volume" in props and "volumeDB" in props:
+            raise ValueError("请指定 volume 或 volumeDB 其中一个")
+        if "volume" in props or "volumeDB" in props:
+            value = props["volume"] if "volume" in props else 10 ** (props["volumeDB"] / 20)
+            keyframes.edit(audio["volume"], tick, value)
         for key in ("fadeIn", "fadeOut"):
             if key + "Frames" in props:
                 length = min(clip["duration"], props[key + "Frames"] * canvas(draft)["frameTicks"])
@@ -218,12 +294,36 @@ def _properties(draft, ident, fields):
                     audio.pop(key, None)
     if "video" in fields:
         video = clip.setdefault("videoAdjustments", picture_defaults())
-        for key, value in fields["video"].items():
-            if key in ("x", "y"):
-                video["position"]["base"][key] = value if key == "x" else -value
+        props = fields["video"]
+        if "lockAspectRatio" in props:
+            video["keepsAspectRatio"] = props["lockAspectRatio"]
+        if "x" in props or "y" in props:
+            pos = dict(sample(video["position"], tick))
+            if "x" in props:
+                pos["x"] = props["x"]
+            if "y" in props:
+                pos["y"] = -props["y"]
+            keyframes.edit(video["position"], tick, pos)
+        if "radius" in props:
+            keyframes.edit(video["corners"], tick, dict.fromkeys(video["corners"]["base"], props["radius"]))
+        for key in ("scaleWidth", "scaleHeight", "rotation", "blur", "opacity"):
+            if key not in props:
+                continue
+            channels = keyframes.channels(clip, kind, key)
+            if len(channels) == 1:
+                keyframes.edit(channels[0], tick, props[key])
             else:
-                video[{"scaleWidth": "width", "scaleHeight": "height"}.get(key, key)] = channel(value)
-        video["keepsAspectRatio"] = video["width"] == video["height"]
+                sizes = [max(1, sample(prop, tick)) for prop in channels]
+                factor = max(1 / min(sizes), min(500 / max(sizes), props[key] / sizes[key == "scaleHeight"]))
+                for prop, size in zip(channels, sizes):
+                    keyframes.edit(prop, tick, factor * size)
+    for field in ("color", "perspective"):
+        for name, value in fields.get(field, {}).items():
+            keyframes.edit(keyframes.channels(clip, kind, name)[0], tick, value)
+    if "speed" in fields:
+        if clip.get("speed", {}).get("rate", {}).get("keys"):
+            raise ValueError("请先在编辑器中移除变速关键帧。")
+        set_speed(draft, ident, fields["speed"]["rate"])
 
 
 def _insert(draft, root, name, args):
@@ -263,12 +363,13 @@ def _edit(draft, root, name, args):
     if name == "add_text":
         ident = add_text(draft, args["text"], args.get("startFrame", 0) * step,
                          args["durationFrames"] * step if "durationFrames" in args else 3 * SCALE)
-        _properties(draft, ident, {"text": args.get("style", {})})
+        if args.get("style"):
+            _properties(draft, ident, {"text": args["style"]})
     elif name.startswith("add_"):
         ident = _insert(draft, root, name, args)
     else:
         ident = args["clipId"]
-        _, item = _find(draft, ident)
+        track, item = _find(draft, ident)
         clip = item["clip"]
         if name == "remove_clip":
             remove_clip(draft, ident)
@@ -288,8 +389,10 @@ def _edit(draft, root, name, args):
             else:
                 edit_clip(draft, ident, pos, start, target - pos)
         elif name == "set_clip_properties":
-            _properties(draft, ident, args["properties"])
-    return {"clipId": ident, "clip": _clip(*_find(draft, ident), canvas(draft)["frameTicks"])}
+            _properties(draft, ident, args["properties"], args.get("frame", 0) * step)
+        elif name in ("set_keyframe", "set_keyframe_curve"):
+            keyframes.update(clip, _kind(track), args, step)
+    return {"clipId": ident, "clip": _describe(*_find(draft, ident), canvas(draft)["frameTicks"])}
 
 
 def call(path: Path, name: str, args: dict):
@@ -385,7 +488,7 @@ def run(path: Path):
             else:
                 send(ident, error={"code": -32601, "message": "Method not found"})
                 continue
-        except (OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError, RecursionError) as exc:
             if method != "tools/call":
                 send(ident, error={"code": -32602, "message": str(exc)})
                 continue

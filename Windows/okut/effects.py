@@ -73,8 +73,12 @@ def validate_effects(clip):
             validate_channel(perspective[axis])
     for prop in perspective.get("offsets", {}).values():
         validate_channel(prop, ("x", "y"))
-    for prop in picture.get("color", {}).get("parameters", {}).values():
+    grade = picture.get("color", {})
+    for prop in grade.get("parameters", {}).values():
         validate_channel(prop)
+    if "lut" in grade:
+        from .lut import validate_lut
+        validate_lut(grade["lut"])
     if "audio" in clip:
         validate_channel(audio["volume"])
     if speed:
@@ -118,8 +122,9 @@ def compatibility_warnings(draft):
         picture = clip.get("videoAdjustments", {})
         if any(prop.get("keys") for prop in [picture.get("blur", {}), picture.get("corners", {})]):
             notes.add("动态圆角与模糊在视频中按首帧显示。")
-        if picture.get("color", {}).get("lut"):
-            notes.add("草稿内的压缩 LUT 保留，当前渲染不应用该色表。")
+        if any(k not in ("brightness", "contrast", "saturation", "lutIntensity") and v["keys"]
+               for k,v in picture.get("color", {}).get("parameters", {}).items()):
+            notes.add("部分高级调色关键帧保留，视频按首帧渲染。")
         if picture.get("color") or picture.get("mask") or picture.get("chromaKey"):
             notes.add("调色、蒙版和抠像由 FFmpeg 与 Qt 近似渲染，效果可能与 macOS 不同。")
         if clip.get("speed", {}).get("rate", {}).get("keys"):

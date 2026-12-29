@@ -99,7 +99,7 @@ class Preview(QWidget):
         self.player.stop()
         self.player.setSource(QUrl())
         self.draft, self.root, self.total = draft, root, duration(draft)
-        self.message = "导入素材后，双击素材添加到时间线" if not self.total else ""
+        self.message = "导入视频、图片或音频开始剪辑" if not self.total else ""
         self.frame = QImage()
         self.update()
         self.seek(ticks)

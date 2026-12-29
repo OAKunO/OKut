@@ -1,6 +1,8 @@
 # Run from any directory using a Windows x64 Python 3.12 or 3.13 installation.
 param([string]$Python = "python")
 $ErrorActionPreference = "Stop"
+$previousQt = $env:QT_QPA_PLATFORM
+$previousEncoding = $env:PYTHONUTF8
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
     $base = (Get-Location).Path
@@ -26,6 +28,7 @@ try {
         --add-data "$base/Sources/OKut/Resources/recognize_speech.py:." `
         --add-data "$base/Sources/OKutCore/Resources/*.py:workers" "$base/Windows/main.py"
     Copy-Item LICENSE dist/windows/OKut/
+    Copy-Item "*/procedural-sfx/LICENSE" dist/windows/OKut/LICENSE.procedural-sfx
     Copy-Item Windows/README.md dist/windows/OKut/
     $app = Start-Process -FilePath "$base/dist/windows/OKut/OKut.exe" -ArgumentList "--smoke-test" -PassThru
     if (-not $app.WaitForExit(30000)) {
@@ -35,5 +38,7 @@ try {
     if ($app.ExitCode) { throw "Packaged editor failed its startup test." }
     Compress-Archive -Path dist/windows/OKut -DestinationPath dist/windows/OKut-Windows-x64.zip -Force
 } finally {
+    $env:QT_QPA_PLATFORM = $previousQt
+    $env:PYTHONUTF8 = $previousEncoding
     Pop-Location
 }

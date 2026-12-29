@@ -38,8 +38,11 @@ def _invoke(parent, job, script, label, *args):
     for key in ("OKUT_AI_DOCUMENT", "OKUT_VIDEO_FULL_ACCESS"):
         env.remove(key)
     for key, value in parent.model_options.items():
-        env.insert(key, value)
-    if env.value("OKUT_CHAT_PROVIDER", "local") == "local" or script != "video_chat":
+        if value:
+            env.insert(key, value)
+        else:
+            env.remove(key)
+    if env.value("OKUT_CHAT_PROVIDER", "local") == "local" or script not in ("video_chat", "footage"):
         env.remove("OKUT_PROVIDER_KEY")
     command = [python, "-I", "-B", "-X", "utf8", str(WORKERS / (script + ".py")), *args]
     return run(parent, command, job, label, env=env)
@@ -85,6 +88,8 @@ def sound(parent, draft, root, ticks):
     name, ok = QInputDialog.getItem(parent, "添加音效", "本地合成", list(choices), editable=False)
     if ok:
         folder = root / "素材" / "音效"
+        if not folder.resolve().is_relative_to(root.resolve()):
+            raise ValueError("音效目录位于草稿之外。")
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{name}-{uuid4().hex[:10]}.wav"
         if _invoke(parent, folder, "procedural_sfx", "正在合成音效…", choices[name], "-o", str(path)) is not None:
@@ -149,11 +154,19 @@ def chat(parent, draft, root, selected, ticks):
         QMessageBox.information(parent, "AI 剪辑助手", plan["message"])
         return
     if action in ("inspectFootage", "assembleFootage"):
-        raise ValueError("当前版本暂不支持自动审片与选片，请将素材放到时间线上再指定剪辑范围。")
+        from .footage import review
+        return review(parent, draft, root, plan, context)
     if QMessageBox.question(parent, "应用剪辑计划", plan["message"] + "\n\n继续执行？") != QMessageBox.Yes:
         return
     if action == "speechCut":
-        return speech_cut(parent, draft, root, selected)
+        script = text
+        lo, hi = plan.get("manuscriptStart"), plan.get("manuscriptEnd")
+        if lo is not None or hi is not None:
+            if (not lo or not hi or text.count(lo) != 1 or text.count(hi) != 1
+                    or text.index(lo) > text.index(hi) or text.index(lo) + len(lo) > text.index(hi) + len(hi)):
+                raise ValueError("无法确定参考稿的首尾。请粘贴完整稿子并点「智能剪口播」。")
+            script = text[text.index(lo):text.index(hi)+len(hi)]
+        return speech_cut(parent, draft, root, selected, script)
     for move in plan["sourceZooms"]:
         _camera(draft, move)
     result = None
@@ -211,6 +224,9 @@ def generate(parent, draft, root, selected, ticks, shot=None):
         if _invoke(parent, job, "make_ai_video", "正在制作并校验 AI 视频…", *flags) is None:
             return
         if shot.get("segmentID") and item:
+            source = next(m for m in draft["media"] if m["id"] == item["clip"]["mediaID"])
+            if not source.get("aiSegmentNumber"):
+                raise ValueError("只能替换 AI 片段。")
             remove_clip(draft, selected)
         return _place_result(draft, root, job, brief)
 
@@ -221,6 +237,8 @@ def _place_result(draft, root, job, brief):
     start = brief["startFrame"] * step
     frames = brief["endFrameInclusive"] - brief["startFrame"] + 1
     folder = root / "AI视频" / uuid4().hex
+    if not folder.resolve().is_relative_to(root.resolve()):
+        raise ValueError("AI 视频目录位于草稿之外。")
     folder.mkdir(parents=True)
     movie = folder / "画面.mp4"
     source = job / "result.mp4"

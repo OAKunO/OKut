@@ -64,11 +64,12 @@ class SpeechTests(unittest.TestCase):
         cues[1].keep = False
         with (patch.object(speech, "_options", return_value=(True, True, None, None, "")),
               patch.object(speech, "_read_srt", return_value=cues),
-              patch.object(speech, "_review", return_value=(True, True))):
+              patch.object(speech, "_review", return_value=(True, True, "第一句。第三句！"))):
             speech.speech_cut(None, self.draft, self.root, self.clip)
         path = self.root / "OKut.json"
         save_draft(self.draft, path)
         draft = load_draft(path)
+        self.assertEqual(draft["captionManuscript"], "第一句。第三句！")
         titles, video = [t["placements"] for t in draft["tracks"]]
         audio = draft["audioTracks"][0]["placements"]
         self.assertEqual(video[-1], original)
@@ -97,6 +98,14 @@ class SpeechTests(unittest.TestCase):
             speech._decode({"words": [{"text": "一", "characters": []}]}, SCALE)
         with self.assertRaises(ValueError):
             speech._spans([speech.Cue(10, 20, "一", False)], SCALE, 2000, True)
+
+    def test_reference_prefers_complete_last_take_and_preserves_original_text(self):
+        texts = ["测", "试，", "测", "试", "ＯＫｕｔ。", "废话"]
+        self.assertEqual(speech._match_reference(texts, "测试 OKut！"), ({2, 3, 4}, 6, 6))
+        self.assertEqual(texts[4], "ＯＫｕｔ。")
+        self.assertEqual(speech._match_reference(["错误", "一句台词", "另一句"], "一句台词"), ({1}, 4, 4))
+        with self.assertRaises(ValueError):
+            speech._match_reference(texts, "不相干")
 
     def test_pcm_and_external_worker_contract(self):
         # Exercise FFmpeg and QProcess without downloading a model or requiring torch.

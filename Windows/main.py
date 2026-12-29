@@ -1,7 +1,6 @@
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
@@ -42,7 +41,25 @@ def main():
     window = Editor()
     window.show()
     if "--smoke-test" in sys.argv:
-        QTimer.singleShot(350, window.close)
+        from tempfile import TemporaryDirectory
+        from okut.draft import SCALE, add_text, new_draft, save_draft, load_draft
+        from okut.preview import render_movie
+        from okut.render import probe
+        app.processEvents()
+        try:
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                project = new_draft()
+                project["canvas"] = dict(width=320, height=180, frameTicks=2000)
+                add_text(project, "测试 OKut", 0, SCALE)
+                save_draft(project, root / "OKut.json")
+                project = load_draft(root / "OKut.json")
+                movie = root / "preview.mp4"
+                if not render_movie(window, project, root, movie) or probe(movie)["duration"] != SCALE:
+                    return 1
+        finally:
+            window.close()
+        return 0
     elif len(sys.argv) > 1:
         window.open_path(Path(sys.argv[1]).absolute())
     return app.exec()

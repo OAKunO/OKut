@@ -19,10 +19,10 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           architecture: x64
@@ -30,21 +30,22 @@ jobs:
         run: choco install ffmpeg --yes --no-progress
       - name: Test and package
         run: ./Windows/build.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: OKut-Windows-x64
           path: dist/windows/OKut/
           if-no-files-found: error
 
   shared-workers:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Check shared Python workers
         run: |
+          command -v ffmpeg || brew install ffmpeg
           python3 Scripts/test-video-chat.py
           python3 Scripts/test-video-sound.py
       - name: Check native OKut
