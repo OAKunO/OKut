@@ -107,3 +107,99 @@ def update(clip, kind, args, step):
             pair[0].pop("outgoing", None)
         else:
             pair[0]["outgoing"] = curve
+
+
+def _curve_channels(track, clip, names):
+    """Enumerate existing channels only. Linked width and height can have different timestamps."""
+    all_channels = "all" in names
+    if "sourceVideoTrackID" in track:
+        if "audio" in clip and (all_channels or "volume" in names):
+            yield clip["audio"]["volume"]
+    elif not track.get("isTextTrack"):
+        video = clip.get("videoAdjustments", {})
+        for key in ("width", "height", "position", "rotation", "corners", "opacity", "blur"):
+            selected = names.intersection(("scale", "scale" + key.title())) if key in ("width", "height") else key in names
+            if key in video and (all_channels or selected):
+                yield video[key]
+        if all_channels or "color" in names:
+            for key, prop in video.get("color", {}).get("parameters", {}).items():
+                if key in GRADES or key == "lutIntensity":
+                    yield prop
+        if all_channels or "perspective" in names:
+            perspective = video.get("perspective", {})
+            for axis in AXES:
+                if axis in perspective:
+                    yield perspective[axis]
+            yield from perspective.get("offsets", {}).values()
+
+
+def _speed_length(speed):
+    # Integrate in source time as ClipTimeMap does, before normalizing to any
+    # previously stored output duration.
+    from .effects import sample_times
+    rate = speed["rate"]
+    times = sample_times([rate], speed["sourceDuration"], 6000)
+
+    def reciprocal(tick):
+        return 1 / max(.1, min(10, sample(rate, tick)))
+
+    return round(sum((b-a)*(reciprocal(a) + 4*reciprocal((a+b)//2) + reciprocal(b))/6
+                     for a, b in zip(times, times[1:])))
+
+
+def apply_curves(draft, edit):
+    """Apply an already selection-checked video_chat curveEdit. Return the changed interval count."""
+    from .draft import canvas, placements
+
+    ids = [ident.upper() for ident in edit["clipIDs"]]
+    names = set(edit["channels"])
+    preset = edit["preset"]
+    valid = {"all", "scale", "scaleWidth", "scaleHeight", "position", "rotation", "corners",
+             "opacity", "blur", "perspective", "color", "volume", "speed"}
+    if not names or names - valid or preset not in PRESETS:
+        raise ValueError("关键帧通道或曲线预设无效。")
+    items = {item["clip"]["id"].upper(): (track, item) for track, item in placements(draft)}
+    if not ids or len(ids) != len(set(ids)) or not set(ids).issubset(items):
+        raise ValueError("链接的片段已变更，请重新选择。")
+    curve = dict(zip(CONTROLS, PRESETS[preset])) if preset != "linear" else None
+    step = canvas(draft)["frameTicks"]
+
+    def apply(prop, length):
+        count = 0
+        keys = prop["keys"]
+        for start, end in zip(keys, keys[1:]):
+            if 0 <= start["time"] < end["time"] <= length and start.get("outgoing") != curve:
+                if curve is None:
+                    start.pop("outgoing", None)
+                else:
+                    start["outgoing"] = curve.copy()
+                count += 1
+        return count
+
+    changed = 0
+    targets = sorted((items[ident] for ident in ids), key=lambda pair: pair[1]["position"], reverse=True)
+    for track, item in targets:
+        clip = item["clip"]
+        changed += sum(apply(prop, clip["duration"]) for prop in _curve_channels(track, clip, names))
+        speed = clip.get("speed")
+        if not speed or not names.intersection(("all", "speed")):
+            continue
+        before = _speed_length(speed)
+        changed += apply(speed["rate"], speed["sourceDuration"])
+        length = _speed_length(speed)
+        if before == length:
+            continue
+        length = max(step, length)
+        fade = clip.get("audio", {}).get("fadeOut")
+        if fade and fade["end"] == clip["duration"]:
+            fade["start"] += length - clip["duration"]
+            fade["end"] = length
+        clip["duration"] = length
+        finish = item["position"] + length
+        lane = track["placements"]
+        for following in lane[lane.index(item)+1:]:
+            if following["position"] >= finish:
+                break
+            following["position"] = (finish+step-1)//step*step
+            finish = following["position"] + following["clip"]["duration"]
+    return changed

@@ -24,6 +24,7 @@ try {
     Invoke-OKutPython -m unittest discover -s Windows/tests -t Windows -v
     Invoke-OKutPython -m PyInstaller --noconfirm --onedir --windowed --name OKut --noupx `
         --workpath .build/windows --specpath .build/windows --distpath dist/windows `
+        --hidden-import wave --copy-metadata lzfse `
         --icon "$base/Resources/OKut.png" --add-data "$base/Resources/OKut.png:Resources" `
         --add-data "$base/Sources/OKut/Resources/recognize_speech.py:." `
         --add-data "$base/Sources/OKutCore/Resources/*.py:workers" "$base/Windows/main.py"

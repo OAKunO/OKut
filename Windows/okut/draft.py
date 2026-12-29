@@ -137,6 +137,9 @@ def _validate_clip(track, clip, media):
             pos = style["placement"]
             _require(all(type(pos[k]) in (float, int) and abs(pos[k]) <= 100_000 for k in ("x", "y", "scale"))
                      and 1 <= pos["scale"] <= 500)
+        for key, maximum in (("boldAmount", 100), ("shadowAmount", 300)):
+            amount = style.get(key, maximum)
+            _require(type(amount) in (float, int) and 0 <= amount <= maximum)
         opacity = style.get("opacityAmount", 100)
         _require(type(opacity) in (float, int) and 0 <= opacity <= 100
                  and type(style.get("boldEnabled", False)) is bool)
@@ -189,6 +192,8 @@ def _validate(draft, root):
             unique(clip["id"])
             _validate_clip(track, clip, sources[clip["mediaID"]])
             end = _end(item)
+    from . import segments
+    segments.validate(draft)
 
 
 def load_draft(path: Path) -> dict:
@@ -283,7 +288,9 @@ def append_clip(draft, media_id, position=None, *, include_audio=True, source_st
     if kind != "audio":
         if not _free(video, position, length):
             video = _track()
-            draft["tracks"].insert(0, video)
+            # Keep captions above inserted overlays.
+            tracks = draft["tracks"]
+            tracks.insert(next(i for i, t in enumerate(tracks) if not t.get("isTextTrack")), video)
         _insert(video, {"clip": clip, "position": position})
     if kind == "audio" or (media["hasAudio"] and include_audio):
         if kind != "audio":
@@ -380,8 +387,12 @@ def split_clip(draft, clip_id, position) -> str:
 
 
 def remove_clip(draft, clip_id):
-    for track, item in _linked(draft, clip_id):
+    group = _linked(draft, clip_id)
+    owners = {p["clip"]["id"] for _, p in group}
+    for track, item in group:
         track["placements"].remove(item)
+    for track in draft["audioTracks"]:
+        track["placements"] = [p for p in track["placements"] if p["clip"].get("soundOwnerID") not in owners]
     draft["tracks"] = [t for t in draft["tracks"] if t["isPrimary"] or t["placements"]]
     draft["audioTracks"] = [t for t in draft["audioTracks"] if t["placements"]]
     ids = {t["id"] for t in draft["tracks"]}
@@ -389,4 +400,7 @@ def remove_clip(draft, clip_id):
         if track["sourceVideoTrackID"] not in ids:
             track["sourceVideoTrackID"] = _primary(draft)["id"]
     used = {item["clip"]["mediaID"] for _, item in placements(draft)}
-    draft["media"] = [m for m in draft["media"] if m.get("mediaKind") != "text" or m["id"] in used]
+    draft["media"] = [m for m in draft["media"] if m.get("mediaKind") not in ("text", "aiPlaceholder") or m["id"] in used]
+    for media in draft["media"]:
+        if media["id"] not in used and media.pop("aiSegmentNumber", None):
+            media["aiLibraryRole"] = "savedOutput"

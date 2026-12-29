@@ -2,7 +2,9 @@
 
 一款面向口播和 AI 视频创作的开源 macOS 多轨剪辑器。用字格选择要保留的口播，自动生成独立字幕。在同一条时间线上编辑原片、AI 画面、音效和关键帧，也可以通过本地 MCP 操作草稿。
 
-[下载最新安装包](https://github.com/OAKunO/OKut/releases/latest) · [本地构建](#开发) · [OKut MCP](#okut-mcp) · [MIT 许可](LICENSE)
+[下载 macOS 安装包](https://github.com/OAKunO/OKut/releases/latest) · [Windows 预览版](Windows/README.md) · [本地构建](#开发) · [OKut MCP](#okut-mcp) · [MIT 许可](LICENSE)
+
+Windows 10/11 x64 用户可查看 [Windows 构建、使用说明和兼容范围](Windows/README.md)。两个版本共用 `OKut.json` 草稿格式。跨系统移动前请保留项目文件夹和原素材，先用副本核对字幕、画面效果和声音。下文以 macOS 版为例。
 
 ## 安装与更新
 

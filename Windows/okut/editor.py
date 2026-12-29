@@ -185,7 +185,7 @@ class Editor(QMainWindow):
         vertical.setChildrenCollapsible(False)
         editing.attach(self)
         ai = self.menuBar().addMenu("AI 与音效")
-        for name, method in [("剪辑助手", "chat"), ("生成 AI 视频", "generate"),
+        for name, method in [("剪辑助手", "chat"), ("管理 AI 片段", "manage"), ("生成 AI 视频", "generate"),
                              ("添加音效", "sound"), ("模型配置", "settings")]:
             ai.addAction(name, lambda checked=False, key=method: self.ai(key))
         self.recent = self.menuBar().addMenu("最近打开")
@@ -305,6 +305,7 @@ class Editor(QMainWindow):
         draft = deepcopy(self.draft)
         try:
             result = operation(draft, *args)
+            model._validate(draft, self.root)
         except (ValueError, OSError) as exc:
             self.warning(exc)
             return
@@ -478,6 +479,8 @@ class Editor(QMainWindow):
                     or (info["mediaKind"] != "image" and info["duration"] + self.frame < media["duration"])):
                 raise ValueError("请选择同类型、具有原音轨且时长足够的素材。")
             media["url"] = Path(filename).as_uri()
+            media["canvas"] = info["canvas"]
+            media["hasAudio"] = info["hasAudio"]
             media_path(media, self.root)
 
         self.change(replace)
@@ -528,6 +531,9 @@ class Editor(QMainWindow):
             except ValueError as exc:
                 self.warning(exc)
         elif self.path or self.save():
+            if action == "manage":
+                from .segment_dialog import manage
+                return self.change(lambda d: manage(self, d, self.root, self.selected, self.snap()))
             args = [self.selected] if action != "sound" else []
             self.change(lambda d: getattr(ai, action)(self, d, self.root, *args, self.snap()))
 

@@ -34,7 +34,7 @@ def _pins(settings, tick, w, h, width, height, ratio):
 
 def _mask(path, settings, tick, w, h, ratio):
     mask = settings.get("mask", {})
-    radii = sample(settings["corners"], tick)
+    radii = sample(settings["corners"], tick) if not settings["corners"]["keys"] else picture_defaults()["corners"]["base"]
     if not mask and not any(radii.values()):
         return False
     image = QImage(w, h, QImage.Format.Format_Grayscale8)
@@ -88,37 +88,59 @@ def _mask(path, settings, tick, w, h, ratio):
     return True
 
 
-def _grade(settings, tick, stop):
+def _controls(name, ident, params):
+    # sendcmd evaluates these at each input timestamp. Target only the
+    # matching clip, using both old and new FFmpeg filter instance names.
+    commands = []
+    for key, value in params.items():
+        value = value.replace(",", r"\\,")
+        for target in (ident, f"{name}@{ident}"):
+            commands.append(f"[expr] {target} {key} {value}")
+    return f"sendcmd=c='0 {','.join(commands)}',{name}@{ident}"
+
+
+def _grade(settings, tick, stop, layer, ratio):
     grade = settings.get("color", {})
     params = grade.get("parameters", {}) if grade.get("enabled", True) else {}
 
-    def value(name):
-        return max(-1, min(1, sample(params.get(name, channel(0)), tick) / 100))
+    def animated(key, variable="t"):
+        prop = params.get(key, channel(0))
+        times = sample_times([prop], stop) if stop else [tick]
+        return expression([(t/SCALE, min(1, max(-1, sample(prop,t)/100))) for t in times], variable)
 
-    def animated(name):
-        prop = params.get(name, channel(0))
-        return expression([(t/SCALE, sample(prop, t)/100) for t in sample_times([prop], stop)], "t") if stop else str(value(name))
+    def mix(name, effect, strength):
+        # Blend fixed-strength filters that lack native runtime controls.
+        return (f"split[{name}{layer}][raw{name}{layer}];[{name}{layer}]{effect}[fx{name}{layer}];"
+                f"[raw{name}{layer}][fx{name}{layer}]blend=all_expr='A+(B-A)*clip({strength},0,1)'")
 
-    if params:
-        brightness = .15*(value("brilliance") + value("whites") + value("blacks"))
-        yield (f"eq=brightness='({animated('brightness')})*0.5+({brightness})':"
-               f"contrast='1+{animated('contrast')}-({value('fade')*.55})':"
-               f"saturation='1+{animated('saturation')}+({value('vibrance')*.6})':eval=frame")
-        temp, tint = value("temperature")*.35, value("tint")*.35
-        high, low = value("highlights")*.4, value("shadows")*.4
-        if temp or tint or high or low:
-            yield f"colorbalance=rm={temp}:bm={-temp}:gm={-tint}:rs={low}:gs={low}:bs={low}:rh={high}:gh={high}:bh={high}"
-        sharp = value("sharpen") + value("clarity")
-        if sharp:
-            yield f"unsharp=5:5:{sharp}"
-        if value("grain") > 0:
-            yield f"noise=alls={round(value('grain')*30)}:allf=t+u"
-        if value("vignette"):
-            mode = "forward" if value("vignette") > 0 else "backward"
-            yield f"vignette=angle={abs(value('vignette'))*1.4}:mode={mode}"
-    blur = sample(settings.get("blur", channel(0)), tick)
-    if blur > 0:
-        yield f"gblur=sigma={min(100, blur)*.5}"
+    if params.keys() - {"lutIntensity"}:
+        light = "+".join(animated(k) for k in ("brilliance", "whites", "blacks"))
+        yield (f"eq=brightness='{animated('brightness')}*0.5+0.15*({light})':"
+               f"contrast='1+{animated('contrast')}-{animated('fade')}*0.55':"
+               f"saturation='1+{animated('saturation')}+{animated('vibrance')}*0.6':eval=frame")
+        balance = {}
+        for key, targets, factor in (("temperature", "rm", .35), ("temperature", "bm", -.35),
+                                     ("tint", "gm", -.35), ("highlights", "rh gh bh", .4),
+                                     ("shadows", "rs gs bs", .4)):
+            if key in params:
+                for target in targets.split():
+                    balance[target] = f"{animated(key,'T')}*{factor}"
+        if balance:
+            yield _controls("colorbalance", f"colors{layer}", balance)
+        if "sharpen" in params or "clarity" in params:
+            yield mix("sharp", "unsharp=5:5:2", f"({animated('sharpen','T')}+{animated('clarity','T')})/2")
+        if "grain" in params:
+            yield mix("grain", "noise=alls=30:allf=t+u", animated("grain", "T"))
+        if "vignette" in params:
+            for sign, mode in ((1,"forward"), (-1,"backward")):
+                yield f"vignette=angle='max(0,{sign}*{animated('vignette')})*1.4':mode={mode}:eval=frame"
+    blur = settings.get("blur", channel(0))
+    if stop and blur["keys"]:
+        sigma = expression([(t/SCALE, max(0,min(100,sample(blur,t)))*.5*ratio)
+                            for t in sample_times([blur], stop)], "T")
+        yield _controls("gblur", f"blur{layer}", {"sigma": sigma, "sigmaV": sigma})
+    elif sample(blur, tick) > 0:
+        yield f"gblur=sigma={min(100, sample(blur, tick))*.5*ratio}"
     chroma = settings.get("chromaKey", {})
     if chroma.get("enabled"):
         color = "".join(f"{round(255*max(0,chroma['color'][c])):02x}" for c in ("red","green","blue"))
@@ -159,7 +181,7 @@ def picture_filter(filters, source, path, layer, picture, media, clip, size, rat
         else:
             picture = f"[graded{layer}][original{layer}]"
         chain = [f"blend={mix}"]
-    chain.extend(_grade(settings, tick, stop))
+    chain.extend(_grade(settings, tick, stop, layer, ratio))
     chain.append("format=yuva444p")
     mask_path = path / f"mask{layer}.png"
     if _mask(mask_path, settings, tick, w, h, ratio):
@@ -173,9 +195,21 @@ def picture_filter(filters, source, path, layer, picture, media, clip, size, rat
         picture = f"[masked{layer}]"
         chain = ["format=yuva444p"]
     opacity = settings.get("opacity", channel(100))
-    if stop and opacity["keys"]:
-        alpha = expression([(t/SCALE, sample(opacity,t)/100) for t in sample_times([opacity], stop)], "T")
-        chain += [f"geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*clip({alpha},0,1)':i=nearest"]
+    corners = settings["corners"]
+    if (stop and opacity["keys"]) or corners["keys"]:
+        times = sample_times([opacity], stop) if stop else [tick]
+        alpha = expression([(t/SCALE, sample(opacity,t)/100) for t in times], "T")
+        equation = f"alpha(X,Y)*clip({alpha},0,1)"
+        if corners["keys"]:
+            times = sample_times([corners], stop) if stop else [tick]
+            a,b,c,d = [expression([(t/SCALE, sample(corners,t)[key]*ratio) for t in times], "T")
+                       for key in ("topLeft","topRight","bottomLeft","bottomRight")]
+            # Select one radius for this quadrant, then measure the distance
+            # to the rounded rectangle's inner edge in pixel coordinates.
+            radius = f"if(lt(Y,H/2),if(lt(X,W/2),{a},{b}),if(lt(X,W/2),{c},{d}))"
+            distance = "hypot(max(0,ld(0)-min(X,W-X)),max(0,ld(0)-min(Y,H-Y)))"
+            equation = f"st(0,clip({radius},0,min(W,H)/2));{equation}*clip(ld(0)+1-{distance},0,1)"
+        chain += [f"geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{equation}':i=nearest"]
     elif sample(opacity, tick) != 100:
         chain += [f"colorchannelmixer=aa={max(0, min(1, sample(opacity,tick)/100))}"]
     geom = {key: settings.get(key) for key in ("position", "rotation", "width", "height", "perspective")}

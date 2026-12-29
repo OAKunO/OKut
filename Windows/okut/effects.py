@@ -1,5 +1,6 @@
 """OKutCore keyframes and timing. Time values in a clip are local ticks."""
 
+from bisect import bisect_left
 from math import ceil
 
 from .draft import SCALE, _free, _linked, _source, _validate_range, placements
@@ -120,11 +121,6 @@ def compatibility_warnings(draft):
     for _, item in placements(draft):
         clip = item["clip"]
         picture = clip.get("videoAdjustments", {})
-        if any(prop.get("keys") for prop in [picture.get("blur", {}), picture.get("corners", {})]):
-            notes.add("动态圆角与模糊在视频中按首帧显示。")
-        if any(k not in ("brightness", "contrast", "saturation", "lutIntensity") and v["keys"]
-               for k,v in picture.get("color", {}).get("parameters", {}).items()):
-            notes.add("部分高级调色关键帧保留，视频按首帧渲染。")
         if picture.get("color") or picture.get("mask") or picture.get("chromaKey"):
             notes.add("调色、蒙版和抠像由 FFmpeg 与 Qt 近似渲染，效果可能与 macOS 不同。")
         if clip.get("speed", {}).get("rate", {}).get("keys"):
@@ -139,27 +135,28 @@ def sample(prop, time):
         return prop["base"]
     if time <= keys[0]["time"]:
         return keys[0]["value"]
-    for left, right in zip(keys, keys[1:]):
-        if time > right["time"]:
-            continue
-        f = (time - left["time"]) / (right["time"] - left["time"])
-        curve = left.get("outgoing")
-        if curve:
-            def cubic(t, axis):
-                return (3 * t * (1-t) ** 2 * curve[axis+"1"] + 3 * t*t * (1-t) * curve[axis+"2"] + t**3)
-            low, high = 0, 1
-            for _ in range(24):
-                mid = (low + high) / 2
-                if cubic(mid, "x") < f:
-                    low = mid
-                else:
-                    high = mid
-            f = cubic((low + high) / 2, "y")
-        a, b = left["value"], right["value"]
-        if isinstance(a, dict):
-            return {name: a[name] + (b[name] - a[name]) * f for name in a}
-        return a + (b - a) * f
-    return keys[-1]["value"]
+    index = bisect_left(keys, time, key=lambda k: k["time"])
+    if index == len(keys):
+        return keys[-1]["value"]
+    left, right = keys[index-1], keys[index]
+    f = (time - left["time"]) / (right["time"] - left["time"])
+    curve = left.get("outgoing")
+    if curve:
+        def cubic(t, axis):
+            return (3 * t * (1-t) ** 2 * curve[axis+"1"] + 3 * t*t * (1-t) * curve[axis+"2"] + t**3)
+        low, high = 0, 1
+        for _ in range(24):
+            mid = (low + high) / 2
+            if cubic(mid, "x") < f:
+                low = mid
+            else:
+                high = mid
+        f = cubic((low + high) / 2, "y")
+    a, b = left["value"], right["value"]
+    if isinstance(a, dict):
+        return {name: a[name] + (b[name] - a[name]) * f for name in a}
+    return a + (b - a) * f
+
 
 
 def expression(points, variable):
@@ -184,7 +181,11 @@ def sample_times(props, length, interval=None):
                 count = min(96, max(4, ceil((end-start)/interval))) if interval else 12
                 if start < end:
                     times.update(start + (end-start)*j // count for j in range(1, count))
-    return sorted(times)
+    # Keep expression size independent of the number of frames in long clips.
+    ordered = sorted(times)
+    if len(ordered) <= 257:
+        return ordered
+    return [ordered[i*(len(ordered)-1)//256] for i in range(257)]
 
 
 def time_map(clip):
@@ -265,7 +266,7 @@ def set_speed(draft, clip_id, speed):
         clip["duration"] = length
 
 
-def audio_filters(clip):
+def audio_filters(clip, index):
     points = time_map(clip)
     source, length = points[-1]
     chain = ["aresample=48000:first_pts=0",
@@ -276,8 +277,13 @@ def audio_filters(clip):
     elif len(rates) > 1:
         # Four cascaded stages keep the full 0.1..10 range within atempo's
         # pitch-preserving 0.5..2 range. Update all four in source time.
-        changes = ";".join(f"{time:.7f} atempo tempo {rate**.25:.8f}" for time, rate in rates)
-        chain += [f"asendcmd=c='{changes}'"] + ["atempo"] * 4
+        names = [f"pitch{index}_{i}" for i in range(4)]
+        changes = []
+        for time, rate in rates:
+            # FFmpeg 6 addresses an instance by name, newer versions use filter@name.
+            updates = [f"{target} tempo {rate**.25:.8f}" for name in names for target in (name, "atempo@"+name)]
+            changes.append(f"{time:.7f} " + ",".join(updates))
+        chain += [f"asendcmd=c='{';'.join(changes)}'"] + ["atempo@"+name for name in names]
     elif source != length:
         rate = source/length
         while not .5 <= rate <= 2:

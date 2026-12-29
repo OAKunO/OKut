@@ -104,3 +104,28 @@ class EffectTests(unittest.TestCase):
                                          "-vf", "alphaextract,format=gray", "-f", "rawvideo", "-"], timeout=30)
         self.assertLess(min(alpha), 4)
         self.assertGreater(max(alpha), 250)
+
+    def test_animated_corners_blur_and_grade(self):
+        def ramp(first, last):
+            return {"base": first, "keys": [{"time": 0, "value": first},
+                                            {"time": SCALE//2, "value": last}]}
+
+        corners = self.picture["corners"]["base"]
+        self.picture.update(position=channel({"x": 0, "y": 0}), blur=ramp(0, 5),
+                            corners=ramp(corners, dict.fromkeys(corners, 40)))
+        self.picture["color"] = {"enabled": True, "parameters": {
+            "saturation": ramp(0, -100), "temperature": ramp(0, 2), "grain": ramp(0, 4),
+            "sharpen": ramp(0, 8), "vignette": ramp(0, 10),
+        }}
+        output = self.root / "动画.mp4"
+        command = render_command(self.draft, self.root, output, self.root)
+        subprocess.check_output(command, cwd=self.root, timeout=30)
+        pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", output,
+                                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], timeout=30)
+        self.assertGreater(pixels[0], 210)
+        last = pixels[-160*90*3:]
+        self.assertLess(max(last[:3]), 20)
+        center = 3*(160*45 + 80)
+        rgb = last[center:center+3]
+        self.assertGreater(min(rgb), 30)
+        self.assertLess(max(rgb)-min(rgb), 25)

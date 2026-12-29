@@ -37,6 +37,8 @@ jobs:
           if-no-files-found: error
 
   shared-workers:
+    # Run the native regression suite once per PR revision, and on manual builds.
+    if: github.event_name != 'push'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:

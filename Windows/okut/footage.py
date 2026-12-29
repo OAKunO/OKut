@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QLabel, QListWidget, QListWidgetItem,
-    QMessageBox, QPushButton, QVBoxLayout,
+    QMessageBox, QProgressDialog, QPushButton, QVBoxLayout,
 )
 
 from .ai import _invoke
@@ -121,19 +121,28 @@ def _inspect(parent, folder, files, paths, shared):
             return notes, windows
         _require(not windows)
         images, attached = [], []
-        for i, sample in enumerate(samples):
-            key, sec = sample["id"], sample["seconds"]
-            _require(key in seen and type(sec) in (int, float) and 0 <= sec < lengths[key])
-            path, info, stamp = paths[key]
-            _require(_stamp(path) == stamp)
-            step = info["canvas"]["frameTicks"]
-            tick = int(sec * SCALE) // step * step
-            output = folder / f"frame-{turn}-{i}.jpg"
-            actual = _frame(path, tick / SCALE, output)
-            _require(_stamp(path) == stamp and 0 <= actual < lengths[key])
-            seen[key].append(actual)
-            attached.append(dict(id=key, seconds=actual))
-            images.append(str(output))
+        progress = QProgressDialog("正在读取视频画面…", "取消", 0, len(samples), parent)
+        progress.setWindowModality(Qt.WindowModal)
+        try:
+            for i, sample in enumerate(samples):
+                progress.setValue(i)
+                if progress.wasCanceled():
+                    raise InterruptedError
+                key, sec = sample["id"], sample["seconds"]
+                _require(key in seen and type(sec) in (int, float) and 0 <= sec < lengths[key])
+                path, info, stamp = paths[key]
+                _require(_stamp(path) == stamp)
+                step = info["canvas"]["frameTicks"]
+                tick = int(sec * SCALE) // step * step
+                output = folder / f"frame-{turn}-{i}.jpg"
+                actual = _frame(path, tick / SCALE, output)
+                _require(_stamp(path) == stamp and 0 <= actual < lengths[key])
+                seen[key].append(actual)
+                attached.append(dict(id=key, seconds=actual))
+                images.append(str(output))
+        finally:
+            progress.close()
+            progress.deleteLater()
     raise ValueError("16 轮审片后仍无可用结果。")
 
 
@@ -199,6 +208,8 @@ def review(parent, draft, root, plan, context):
     _require(action in ("inspectFootage", "assembleFootage"))
     paths, files = {}, []
     for path in _choose(parent, draft, root):
+        if path.resolve().drive.startswith("\\\\") or not path.is_file():
+            raise ValueError("请只选择本地磁盘上的视频文件。")
         stamp, info = _stamp(path), probe(path)
         if info["mediaKind"] != "video":
             raise ValueError("请只选择视频素材。")
@@ -223,7 +234,8 @@ def review(parent, draft, root, plan, context):
                 batch.mkdir()
                 facts, windows = _inspect(parent, batch, files[i:i+4], paths, shared)
                 notes.extend(facts)
-                candidates.extend(dict(w, index=len(candidates)) for w in windows)
+                for window in windows:
+                    candidates.append(dict(window, index=len(candidates)))
             result = _ask(parent, job, dict(shared, stage="finish", observations=notes, candidates=candidates, files=files))
             message, edits = result["message"], result["edits"]
             _require(isinstance(message, str) and isinstance(edits, list) and (not edits or action == "assembleFootage"))

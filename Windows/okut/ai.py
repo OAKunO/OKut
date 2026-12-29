@@ -2,10 +2,11 @@
 
 import json
 import os
+import runpy
 import shutil
 import sys
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -15,7 +16,8 @@ from PySide6.QtWidgets import (
     QLineEdit, QMessageBox, QPlainTextEdit, QSpinBox,
 )
 
-from .draft import SCALE, add_media, append_clip, canvas, duration, placements, remove_clip
+from . import segments
+from .draft import SCALE, add_media, append_clip, canvas, duration, placements
 from .effects import picture_defaults
 from .inspector import find_clip
 from .preview import render_movie
@@ -65,6 +67,9 @@ def settings(parent):
             field.setEchoMode(QLineEdit.Password)
         fields[key] = field
         form.addRow(label, field)
+    # An existing secret belongs only to its currently configured endpoint.
+    provider.currentIndexChanged.connect(lambda: fields["OKUT_PROVIDER_KEY"].clear())
+    fields["OKUT_CHAT_BASE"].textEdited.connect(lambda: fields["OKUT_PROVIDER_KEY"].clear())
     form.addRow(QLabel("配置只在当前窗口生效。AI 视频始终使用本机 Codex。"))
     if _accept(form, dialog):
         options = {k: field.text().strip() for k, field in fields.items()}
@@ -92,15 +97,21 @@ def sound(parent, draft, root, ticks):
             raise ValueError("音效目录位于草稿之外。")
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{name}-{uuid4().hex[:10]}.wav"
-        if _invoke(parent, folder, "procedural_sfx", "正在合成音效…", choices[name], "-o", str(path)) is not None:
-            media = add_media(draft, path, probe(path))
-            draft.setdefault("soundEffectIDs", []).append(media["id"])
-            return append_clip(draft, media["id"], ticks)
+        return add_sound(draft, path, choices[name], ticks)
+
+
+def add_sound(draft, path, kind, ticks):
+    recipe = runpy.run_path(str(WORKERS / "procedural_sfx.py"))
+    if recipe["write_effect"](path, recipe["synthesize"](kind, 0), kind):
+        media = add_media(draft, path, probe(path))
+        draft.setdefault("soundEffectIDs", []).append(media["id"])
+        return append_clip(draft, media["id"], ticks)
 
 
 def _context(draft, current, ticks, conversation):
     step = canvas(draft)["frameTicks"]
-    clips, segments = [], []
+    clips, shots = [], []
+    selection = current if isinstance(current, set) else {current}
     sources = {m["id"]: m for m in draft["media"]}
     for track, item in placements(draft):
         clip = item["clip"]
@@ -112,10 +123,11 @@ def _context(draft, current, ticks, conversation):
                    originalPrimaryVideo=source and track["isPrimary"], hasSourceAudio=media["hasAudio"])
         if kind == "text":
             row["text"] = clip["textStyle"]["content"]
-        if media.get("aiSegmentNumber"):
-            segments.append({**row, "title": clip.get("aiTitle", ""), "prompt": clip.get("aiPrompt", "")})
+        if media.get("aiSegmentNumber") and kind != "audio":
+            shots.append({**row, "title": clip.get("aiTitle", ""), "prompt": clip.get("aiPrompt", "")})
         clips.append(row)
-    return dict(clips=clips, segments=segments, linkedClips=[c for c in clips if c["id"] == current],
+    linked = [dict(c, startFrame=c["start"], endFrame=c["end"]) for c in clips if c["id"] in selection]
+    return dict(clips=clips, segments=shots, linkedClips=linked, supportsKeyframeCurves=True,
                 fps=SCALE / step, playheadFrame=ticks // step, conversation=conversation,
                 referenceManuscript=draft.get("captionManuscript", ""))
 
@@ -140,7 +152,7 @@ def chat(parent, draft, root, selected, ticks):
     if not ok or not text.strip():
         return
     conversation = parent.conversation[-10:] + [{"role": "user", "text": text}]
-    context = _context(draft, selected, ticks, conversation)
+    context = _context(draft, parent.timeline.selection or selected, ticks, conversation)
     with TemporaryDirectory() as folder:
         job = Path(folder)
         (job / "turn.json").write_text(json.dumps(context, ensure_ascii=False), "utf-8")
@@ -157,6 +169,11 @@ def chat(parent, draft, root, selected, ticks):
         from .footage import review
         return review(parent, draft, root, plan, context)
     if QMessageBox.question(parent, "应用剪辑计划", plan["message"] + "\n\n继续执行？") != QMessageBox.Yes:
+        return
+    if action == "setKeyframeCurves":
+        from .keyframes import apply_curves
+        if not apply_curves(draft, plan["curveEdit"]):
+            QMessageBox.information(parent, "AI 剪辑助手", "选中片段没有需要更改的关键帧曲线。")
         return
     if action == "speechCut":
         script = text
@@ -179,6 +196,15 @@ def chat(parent, draft, root, selected, ticks):
 
 def generate(parent, draft, root, selected, ticks, shot=None):
     step = canvas(draft)["frameTicks"]
+    # A revision can only replace the named segment. Reject stale IDs before starting Codex.
+    target = selected if shot is None else shot.get("segmentID")
+    previous = next((r for r in segments.list_segments(draft)
+                     if target and r["id"].upper() == target.upper()), None)
+    if shot and target and not previous:
+        raise ValueError("找不到要替换的 AI 片段，请重新选择。")
+    if previous:
+        selected = previous["id"]
+        shot = {**previous, **{k: v for k, v in (shot or {}).items() if v is not None}}
     _, item = find_clip(draft, selected)
     origin = item["position"] if item else ticks
     length = item["clip"]["duration"] if item else 3 * SCALE
@@ -209,6 +235,8 @@ def generate(parent, draft, root, selected, ticks, shot=None):
         raise ValueError("请填写提示词并检查起止帧。")
     brief = dict(**canvas(draft), startFrame=a, endFrameInclusive=b, ticksPerSecond=SCALE,
                  prompt=prompt.toPlainText(), mode=modes[mode.currentIndex()], speech=[])
+    if isinstance(shot.get("title"), str):
+        brief["title"] = shot["title"]
     with TemporaryDirectory() as folder:
         job = Path(folder)
         flags = ["--no-reference"]
@@ -223,15 +251,10 @@ def generate(parent, draft, root, selected, ticks, shot=None):
         (job / "brief.json").write_text(json.dumps(brief, ensure_ascii=False), "utf-8")
         if _invoke(parent, job, "make_ai_video", "正在制作并校验 AI 视频…", *flags) is None:
             return
-        if shot.get("segmentID") and item:
-            source = next(m for m in draft["media"] if m["id"] == item["clip"]["mediaID"])
-            if not source.get("aiSegmentNumber"):
-                raise ValueError("只能替换 AI 片段。")
-            remove_clip(draft, selected)
-        return _place_result(draft, root, job, brief)
+        return _place_result(draft, root, job, brief, previous)
 
 
-def _place_result(draft, root, job, brief):
+def _place_result(draft, root, job, brief, previous=None):
     # Only import validated media. Never execute generated scripts from a draft.
     step = brief["frameTicks"]
     start = brief["startFrame"] * step
@@ -248,12 +271,20 @@ def _place_result(draft, root, job, brief):
     info = probe(movie)
     if info["mediaKind"] != "video" or info["canvas"] != canvas(draft) or abs(info["duration"] - frames * step) > 1:
         raise ValueError("生成画面与草稿规格不一致。")
-    number = 1 + max([m.get("aiSegmentNumber", 0) for m in draft["media"]]
-                     + [s["number"] for s in draft.get("aiVideoSegments", [])] + [0])
+    if previous:
+        number = previous["number"]
+        segments.remove(draft, previous["id"])
+    else:
+        number = 1 + max((s["number"] for s in segments.list_segments(draft)), default=0)
     media = add_media(draft, movie, info)
     media.update(aiSegmentNumber=number, aiVideoMode=brief["mode"])
     selected = append_clip(draft, media["id"], start)
     _, item = find_clip(draft, selected)
+    if previous:
+        selected = item["clip"]["id"] = previous["id"]
+    title = brief.get("title") or (previous or {}).get("title")
+    if title:
+        item["clip"]["aiTitle"] = title[:32]
     item["clip"]["aiPrompt"] = brief["prompt"]
     if brief["mode"] == "greenScreen":
         picture = picture_defaults()
@@ -263,18 +294,33 @@ def _place_result(draft, root, job, brief):
         source = job / name
         if source.is_file() and not source.is_symlink():
             shutil.copyfile(source, folder / target)
-    if (folder / "标题.txt").is_file():
+    if not title and (folder / "标题.txt").is_file():
         with (folder / "标题.txt").open(encoding="utf-8") as stream:
             item["clip"]["aiTitle"] = stream.read(100).strip()
     assets = job / "sound-assets"
     index = assets / "index.json"
-    if index.is_file() and not index.is_symlink() and assets.resolve().parent == job.resolve():
-        for i, entry in enumerate(json.loads(index.read_text("utf-8"))):
-            sound = (assets / entry["file"]).resolve()
-            if not sound.is_relative_to(assets.resolve()) or sound.suffix.lower() != ".wav" or not 0 <= entry["frame"] < frames:
+    if (not assets.is_symlink() and not assets.is_junction() and not index.is_symlink() and index.is_file()):
+        if index.stat().st_size > 1024 * 1024:
+            raise ValueError("生成音效清单过大。")
+        cues = json.loads(index.read_text("utf-8"))
+        if not isinstance(cues, list):
+            raise ValueError("生成音效清单无效。")
+        for i, entry in enumerate(cues):
+            name = entry.get("file") if isinstance(entry, dict) else None
+            # video_sound emits either a direct WAV or <cue number>/<title>.wav.
+            if (not isinstance(name, str) or PureWindowsPath(name).anchor or ":" in name or "\\" in name
+                    or ("/" in name and (name.count("/") != 1 or not name.split("/")[0].isdecimal()))
+                    or not name.lower().endswith(".wav") or type(entry.get("frame")) is not int
+                    or not 0 <= entry["frame"] < frames):
                 raise ValueError("生成音效路径或起点无效。")
+            sound = assets / name
+            if (sound.parent.is_symlink() or sound.parent.is_junction()
+                    or sound.is_symlink() or not sound.is_file()):
+                raise ValueError("生成音效不可用。")
             path = folder / f"音效{i+1}.wav"
             shutil.copyfile(sound, path)
             fx = add_media(draft, path, probe(path))
-            append_clip(draft, fx["id"], start + step * entry["frame"])
+            draft.setdefault("soundEffectIDs", []).append(fx["id"])
+            cue_id = append_clip(draft, fx["id"], start + step * entry["frame"])
+            find_clip(draft, cue_id)[1]["clip"]["soundOwnerID"] = selected
     return selected

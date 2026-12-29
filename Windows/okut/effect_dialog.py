@@ -83,7 +83,9 @@ class EffectsDialog(QDialog):
         pos = style.setdefault("placement", {"x": 0, "y": 0, "scale": 100})
         self.field("字体名称", style, "fontFamily", "")
         self.field("粗体", style, "boldEnabled", False)
+        self.field("粗体强度", style, "boldAmount", 40, unit=" %")
         self.field("阴影", style, "shadow", False)
+        self.field("阴影强度", style, "shadowAmount", 300, unit=" %", scale=1/3)
         self.field("不透明度", style, "opacityAmount", 100, unit=" %")
         self.field("缩放", pos, "scale", 100, 1, 500, " %")
         self.field("X", pos, "x", 0, -100000, 100000, " px")
@@ -105,8 +107,9 @@ class EffectsDialog(QDialog):
             widget.setEnabled(not p["position"]["keys"])
         self.animated("旋转", p["rotation"], -3600, 3600, " °")
         self.animated("不透明度", p.setdefault("opacity", channel(100)), 0, 100, " %")
-        self.field("模糊", p.setdefault("blur", channel(0)), "base", 0)
+        self.animated("模糊", p.setdefault("blur", channel(0)), 0, 100)
         corners = p["corners"]
+        self.channels["圆角"] = corners, 0, 8192
         radius = self.field("圆角", corners["base"], "topLeft", 0, 0, 8192, " px")
         old_radius = radius.value()
         radius.setEnabled(not corners["keys"])
@@ -117,6 +120,18 @@ class EffectsDialog(QDialog):
         perspective = p.setdefault("perspective", {"offsets": {}})
         self.animated("左右倾斜", perspective.setdefault("tiltHorizontal", channel(0)), -85, 85, " °")
         self.animated("上下倾斜", perspective.setdefault("tiltVertical", channel(0)), -85, 85, " °")
+        self.tab("透视")
+        pins = perspective.setdefault("offsets", {})
+        for corner, title in zip(("TopLeft", "TopRight", "BottomLeft", "BottomRight"), ("左上", "右上", "左下", "右下")):
+            key = "pin" + corner
+            pin = pins.get(key, channel({"x": 0, "y": 0}))
+            for axis, label in (("x","水平"), ("y","垂直")):
+                widget = self.field(f"{title}角{label}偏移", pin["base"], axis, 0, -500, 500, " %", 100)
+                widget.setEnabled(not pin["keys"])
+            def update_pin(key=key, pin=pin):
+                if pin != channel({"x": 0, "y": 0}):
+                    pins[key] = pin
+            self.commit.append(update_pin)
 
         self.tab("调色")
         grade = p.setdefault("color", {"enabled": True, "parameters": {}})
@@ -128,10 +143,7 @@ class EffectsDialog(QDialog):
             if i == 8:
                 self.tab("色调与效果")
             prop = grade["parameters"].setdefault(key, channel(0))
-            if i < 3:
-                self.animated(label, prop, -100, 100)
-            else:
-                self.field(label, prop, "base", 0, 0 if 11 <= i < 15 else -100, 100).setEnabled(not prop["keys"])
+            self.animated(label, prop, 0 if 11 <= i < 15 else -100, 100)
 
         self.tab("LUT")
         filename = QLineEdit(grade.get("lut", {}).get("name", ""), readOnly=True)
@@ -259,6 +271,8 @@ class EffectsDialog(QDialog):
             prop, low, high = self.channels[channels.currentText()]
             value.setRange(low, high)
             v = sample(prop, frame.value()*self.step)
+            if channels.currentText() == "圆角":
+                v = v["topLeft"]
             pair = isinstance(v, dict)
             y.setEnabled(pair)
             value.setValue(v["x"] if pair else v)
@@ -274,6 +288,8 @@ class EffectsDialog(QDialog):
             prop["keys"] = [k for k in prop["keys"] if k["time"] != tick]
             if not remove:
                 entry = {"time": tick, "value": {"x": value.value(), "y": -y.value()} if y.isEnabled() else value.value()}
+                if channels.currentText() == "圆角":
+                    entry["value"] = dict.fromkeys(prop["base"], value.value())
                 curves = [None, (.42,0,1,1), (0,0,.58,1), (.42,0,.58,1), (.65,0,.35,1)]
                 if points := curves[curve.currentIndex()]:
                     entry["outgoing"] = dict(zip(("x1","y1","x2","y2"), points))

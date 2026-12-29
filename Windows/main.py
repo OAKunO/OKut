@@ -42,6 +42,7 @@ def main():
     window.show()
     if "--smoke-test" in sys.argv:
         from tempfile import TemporaryDirectory
+        from okut.ai import add_sound
         from okut.draft import SCALE, add_text, new_draft, save_draft, load_draft
         from okut.preview import render_movie
         from okut.render import probe
@@ -52,10 +53,14 @@ def main():
                 project = new_draft()
                 project["canvas"] = dict(width=320, height=180, frameTicks=2000)
                 add_text(project, "测试 OKut", 0, SCALE)
+                add_sound(project, root / "点击.wav", "click", 0)
                 save_draft(project, root / "OKut.json")
                 project = load_draft(root / "OKut.json")
                 movie = root / "preview.mp4"
-                if not render_movie(window, project, root, movie) or probe(movie)["duration"] != SCALE:
+                if not render_movie(window, project, root, movie):
+                    return 1
+                info = probe(movie)
+                if info["duration"] != SCALE or not info["hasAudio"]:
                     return 1
         finally:
             window.close()

@@ -74,7 +74,7 @@ def probe(path: Path) -> dict:
             size.update(width=width // 2 * 2, height=height // 2 * 2)
             rate = video.get("avg_frame_rate", "0/0")
             if not still and rate != "0/0" and Fraction(rate) >= 1:
-                size["frameTicks"] = max(SCALE // 120, round(SCALE / Fraction(rate)))
+                size["frameTicks"] = max(1, int(SCALE / Fraction(rate) + Fraction(1, 2)))
         seconds = 5 if still else float((video or audio).get("duration") or data["format"]["duration"])
         ticks = round(seconds * SCALE)
         if ticks <= 0:
@@ -92,15 +92,18 @@ def _title(path: Path, style: dict, width: int, height: int, ratio: float):
     pos = style.get("placement", {})
     font = QFont(style["fontFamily"]) if style.get("fontFamily") else QFont()
     font.setPixelSize(max(1, round(style["fontSize"] * ratio * pos.get("scale", 100) / 100)))
-    font.setBold(style.get("boldEnabled", False))
+    if style.get("boldEnabled"):
+        font.setWeight(QFont.Weight(400 + 100*round(style.get("boldAmount", 40)/20)))
     rect = QRectF(width * .06 + ratio * pos.get("x", 0), ratio * pos.get("y", 0), width * .88, height)
     flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
     with QPainter(image) as painter:
         painter.setFont(font)
-        painter.setOpacity(style.get("opacityAmount", 100) / 100)
+        opacity = style.get("opacityAmount", 100) / 100
         if style.get("shadow"):
+            painter.setOpacity(opacity * style.get("shadowAmount", 300) / 300)
             painter.setPen(Qt.GlobalColor.black)
-            painter.drawText(rect.translated(1, 2), flags, style["content"])
+            painter.drawText(rect.translated(ratio, 2*ratio), flags, style["content"])
+        painter.setOpacity(opacity)
         painter.setPen(Qt.GlobalColor.white)
         painter.drawText(rect, flags, style["content"])
     if not image.save(str(path)):
@@ -202,7 +205,7 @@ def render_command(draft: dict, root: Path, output: Path, work: Path,
             index = source(media_path(library[clip["mediaID"]], root))
             delay = round(item["position"] * 48000 / SCALE)
             label = f"[a{len(audio)}]"
-            filters.append(f"[{index}:a:0]{audio_filters(clip)},adelay={delay}S:all=1{label}")
+            filters.append(f"[{index}:a:0]{audio_filters(clip, len(audio))},adelay={delay}S:all=1{label}")
             audio.append(label)
     if pcm and not audio:
         raise ValueError("没有可识别的音频。")
