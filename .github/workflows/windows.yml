@@ -1,0 +1,51 @@
+name: Windows editor
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &paths
+      - "Windows/**"
+      - ".github/workflows/windows.yml"
+      - "Sources/OKut*/Resources/*.py"
+      - "Resources/OKut.png"
+      - "Tests/Fixtures/**"
+  push:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+      - name: Install FFmpeg
+        run: choco install ffmpeg --yes --no-progress
+      - name: Test and package
+        run: ./Windows/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OKut-Windows-x64
+          path: dist/windows/OKut/
+          if-no-files-found: error
+
+  shared-workers:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shared Python workers
+        run: |
+          python3 Scripts/test-video-chat.py
+          python3 Scripts/test-video-sound.py
+      - name: Check native OKut
+        run: swift test

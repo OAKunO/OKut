@@ -17,3 +17,5 @@ BundledChatModel.json
 AGENTS.md
 演示/
 验证/
+
+.venv/

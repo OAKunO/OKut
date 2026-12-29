@@ -1,0 +1,394 @@
+"""Local stdio MCP for one explicitly selected OKut document. No editor or socket required."""
+
+import hashlib
+import json
+import os
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import unquote
+from uuid import NAMESPACE_URL, uuid5
+
+from .draft import (
+    SCALE, add_media, add_text, append_clip, canvas, duration, edit_clip, load_draft,
+    placements, remove_clip, save_draft, split_clip,
+)
+from .effects import channel, picture_defaults, set_speed, source_offset
+
+
+def revision(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@contextmanager
+def locked(path: Path):
+    # Use a stable sidecar because save_draft replaces the document itself.
+    # The OS releases the byte lock on close, including after a crashed client.
+    lock = path.with_name(f".{path.name}.lock")
+    with lock.open("a+b") as stream:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError("草稿正在写入，请稍后重试。") from error
+        yield
+
+
+def _object(fields, required=()):
+    return {"type": "object", "properties": fields, "required": list(required), "additionalProperties": False}
+
+
+STRING = {"type": "string"}
+FRAME = {"type": "integer", "minimum": 0, "maximum": 100_000_000}
+LENGTH = {**FRAME, "minimum": 1}
+QUERY = {"query": STRING, "offset": FRAME, "limit": {**LENGTH, "maximum": 200}}
+TIMING = {"startFrame": FRAME, "durationFrames": LENGTH}
+CLIP = {"clipId": STRING}
+TEXT = _object({"content": STRING, "fontSize": {"type": "integer", "minimum": 6, "maximum": 1000},
+                "fontFamily": STRING, "shadow": {"type": "boolean"}, "bold": {"type": "boolean"}})
+PROPERTIES = _object({
+    "text": TEXT,
+    "audio": _object({"volume": {"type": "number", "minimum": 0, "maximum": 10**2.5},
+                      "fadeInFrames": FRAME, "fadeOutFrames": FRAME}),
+    "video": _object({key: {"type": "number", "minimum": low, "maximum": high}
+                      for key, low, high in (("scaleWidth", 1, 500), ("scaleHeight", 1, 500),
+                                             ("x", -100000, 100000), ("y", -100000, 100000),
+                                             ("rotation", -3600, 3600), ("opacity", 0, 100))}),
+    "speed": _object({"rate": {"type": "number", "minimum": 0.1, "maximum": 10}}, ("rate",)),
+})
+READ = {
+    "search_tools": ("按名称或关键词搜索可用工具", {"query": STRING}, ()),
+    "get_project": ("读取当前草稿、素材与多轨时间线", {}, ()),
+    "get_clip": ("读取片段详情", CLIP, ("clipId",)),
+    "search_media": ("搜索草稿素材", QUERY, ()),
+    "list_sound_effects": ("搜索音效", QUERY, ()),
+}
+EDIT = {
+    "import_media": ("导入草稿目录内的本地素材", {"path": STRING}, ("path",)),
+    "add_text": ("添加字幕或文字", {**TIMING, "text": STRING, "style": TEXT}, ("text",)),
+    **{f"add_{key}": (f"用 mediaId 或草稿目录内的 path 添加{title}",
+                       {**TIMING, "mediaId": STRING, "path": STRING, "sourceStartFrame": FRAME,
+                        **({"includeAudio": {"type": "boolean"}, "sourceInFrame": FRAME,
+                            "sourceOutFrameExclusive": LENGTH} if key == "video" else {}),
+                        "properties": PROPERTIES}, ())
+       for key, title in (("video", "视频"), ("audio", "音频"), ("image", "图片"), ("sound_effect", "音效"))},
+    "set_clip_properties": ("调整文字、画面、音量、速度", {**CLIP, "properties": PROPERTIES}, ("clipId", "properties")),
+    "move_clip": ("同轨移动片段", {**CLIP, "startFrame": FRAME}, ("clipId", "startFrame")),
+    "trim_clip": ("裁切片段边界", {**CLIP, "targetFrame": FRAME, "edge": {"type": "string", "enum": ["leading", "trailing"]}},
+                  ("clipId", "targetFrame", "edge")),
+    "split_clip": ("在绝对帧切分片段", {**CLIP, "frame": FRAME}, ("clipId", "frame")),
+    "remove_clip": ("删除片段及对齐的关联音视频", CLIP, ("clipId",)),
+    "batch_edit": ("批量提交 1 至 100 项编辑，失败时全部回滚",
+                   {"operations": {"type": "array", "minItems": 1, "maxItems": 100,
+                                   "items": _object({"name": STRING, "arguments": {"type": "object"}},
+                                                    ("name", "arguments"))}}, ("operations",)),
+}
+
+
+def _tools():
+    for name, (description, fields, required) in (READ | EDIT).items():
+        if name not in ("get_project", "search_tools"):
+            fields = {"projectId": STRING, "expectedRevision": STRING, **fields}
+            required = ("projectId", *required)
+        if name in EDIT:
+            required = ("expectedRevision", *required)
+        yield {"name": name, "description": description, "inputSchema": _object(fields, required),
+               "annotations": {"readOnlyHint": name in READ, "openWorldHint": False,
+                               "destructiveHint": name in EDIT}}
+
+
+TOOLS = {t["name"]: t for t in _tools()}
+
+
+def _check(value, schema):
+    kind = schema["type"]
+    if kind == "object":
+        if not isinstance(value, dict):
+            raise ValueError("需要对象参数")
+        if "properties" in schema:
+            if set(schema["required"]) - value.keys() or value.keys() - schema["properties"].keys():
+                raise ValueError("缺少必填参数或包含未知参数")
+            for key, item in value.items():
+                _check(item, schema["properties"][key])
+    elif kind == "array":
+        if not isinstance(value, list) or not schema["minItems"] <= len(value) <= schema["maxItems"]:
+            raise ValueError("批次需要 1 至 100 项编辑")
+        for item in value:
+            _check(item, schema["items"])
+    elif kind in ("integer", "number"):
+        if type(value) not in ((int,) if kind == "integer" else (int, float)) or not schema["minimum"] <= value <= schema["maximum"]:
+            raise ValueError("数值类型或范围无效")
+    elif kind == "boolean":
+        if type(value) is not bool:
+            raise ValueError("需要布尔参数")
+    elif not isinstance(value, str) or not value.strip() or ("enum" in schema and value not in schema["enum"]):
+        raise ValueError("字符串参数无效")
+
+
+def _kind(track):
+    return "audio" if "sourceVideoTrackID" in track else "text" if track.get("isTextTrack") else "video"
+
+
+def _find(draft, ident):
+    for track, item in placements(draft):
+        if item["clip"]["id"] == ident:
+            return track, item
+    raise ValueError("找不到片段")
+
+
+def _media(media):
+    path = unquote(media.get("url", "")).removeprefix("file://")
+    return {"id": media["id"], "mediaId": media["id"], "name": path.rsplit("/", 1)[-1],
+            "kind": media.get("mediaKind", "video"), "durationTicks": media["duration"],
+            "startTicks": media["start"], "frameTicks": media["canvas"]["frameTicks"], "hasAudio": media["hasAudio"]}
+
+
+def _clip(track, item, step):
+    clip = item["clip"]
+    start = item["position"]
+    end = start + clip["duration"]
+    return {"id": clip["id"], "trackId": track["id"], "kind": _kind(track), "mediaId": clip["mediaID"],
+            "startFrame": start // step, "endFrameExclusive": (end + step - 1) // step, "startTicks": start,
+            "endTicks": end, "sourceStartTicks": clip["start"], "durationTicks": clip["duration"],
+            "sourceDurationTicks": clip.get("speed", {}).get("sourceDuration", clip["duration"])}
+
+
+def _read(draft, name, args):
+    step = canvas(draft)["frameTicks"]
+    if name == "get_clip":
+        track, item = _find(draft, args["clipId"])
+        return {**_clip(track, item, step), "clip": item["clip"]}
+    media = [_media(m) for m in draft["media"] if m.get("mediaKind") != "text"]
+    if name == "get_project":
+        return {"name": draft["name"], "canvas": canvas(draft), "ticksPerSecond": SCALE, "media": media,
+                "durationTicks": duration(draft), "endFrameExclusive": (duration(draft) + step - 1) // step,
+                "frameRate": {"numerator": SCALE, "denominator": step},
+                "tracks": [{"id": t["id"], "kind": _kind(t), "primary": t["isPrimary"],
+                            "clips": [_clip(t, p, step) for p in t["placements"]]}
+                           for t in draft["tracks"] + draft["audioTracks"]]}
+    effects = name == "list_sound_effects"
+    query = args.get("query", "").casefold()
+    media = [m for m in media if query in m["name"].casefold()
+             and (not effects or m["id"] in draft.get("soundEffectIDs", []))]
+    i, n = args.get("offset", 0), args.get("limit", 50)
+    result = {"offset": i, "total": len(media), "effects" if effects else "media": media[i:i+n]}
+    if i + n < len(media):
+        result["nextOffset"] = i + n
+    return result
+
+
+def _import(draft, root, raw):
+    from .render import probe
+    if raw.replace("\\", "/").startswith("//") or not Path(raw).is_absolute() or not Path(raw).is_relative_to(root):
+        raise ValueError("仅支持草稿目录内的本地绝对路径")
+    path = Path(raw).resolve()
+    if not path.is_relative_to(root) or not path.is_file() or ":" in path.name:
+        raise ValueError("素材须位于当前草稿目录")
+    return add_media(draft, path, probe(path))
+
+
+def _properties(draft, ident, fields):
+    track, item = _find(draft, ident)
+    kind = _kind(track)
+    if fields.keys() - {kind, "speed"} or ("speed" in fields and kind == "text"):
+        raise ValueError("属性与片段类型不匹配")
+    if "speed" in fields:
+        set_speed(draft, ident, fields["speed"]["rate"])
+    clip = item["clip"]
+    if "text" in fields:
+        for key, value in fields["text"].items():
+            clip["textStyle"]["boldEnabled" if key == "bold" else key] = value
+    if "audio" in fields:
+        audio = clip.setdefault("audio", {"volume": channel(1)})
+        props = fields["audio"]
+        if "volume" in props:
+            audio["volume"] = channel(props["volume"])
+        for key in ("fadeIn", "fadeOut"):
+            if key + "Frames" in props:
+                length = min(clip["duration"], props[key + "Frames"] * canvas(draft)["frameTicks"])
+                if length:
+                    start = 0 if key == "fadeIn" else clip["duration"] - length
+                    audio[key] = {"start": start, "end": start + length}
+                else:
+                    audio.pop(key, None)
+    if "video" in fields:
+        video = clip.setdefault("videoAdjustments", picture_defaults())
+        for key, value in fields["video"].items():
+            if key in ("x", "y"):
+                video["position"]["base"][key] = value if key == "x" else -value
+            else:
+                video[{"scaleWidth": "width", "scaleHeight": "height"}.get(key, key)] = channel(value)
+        video["keepsAspectRatio"] = video["width"] == video["height"]
+
+
+def _insert(draft, root, name, args):
+    if ("path" in args) == ("mediaId" in args):
+        raise ValueError("请指定 path 或 mediaId 其中一个")
+    if "path" in args:
+        media = _import(draft, root, args["path"])
+    else:
+        media = next((m for m in draft["media"] if m["id"] == args["mediaId"]), None)
+    kind = "audio" if name == "add_sound_effect" else name.removeprefix("add_")
+    if not media or media.get("mediaKind", "video") != kind:
+        raise ValueError("素材不存在或类型不匹配")
+    if name == "add_sound_effect" and media["id"] not in draft.setdefault("soundEffectIDs", []):
+        draft["soundEffectIDs"].append(media["id"])
+    step = canvas(draft)["frameTicks"]
+    native = media["canvas"]["frameTicks"]
+    offset = args.get("sourceInFrame", 0) * native + args.get("sourceStartFrame", 0) * step
+    end = args["sourceOutFrameExclusive"] * native if "sourceOutFrameExclusive" in args else media["duration"]
+    length = end - offset
+    if "durationFrames" in args:
+        length = args["durationFrames"] * step
+    if ({"sourceInFrame", "sourceStartFrame"} <= args.keys() or
+            {"sourceOutFrameExclusive", "durationFrames"} <= args.keys()):
+        raise ValueError("源范围参数冲突")
+    position = args["startFrame"] * step if "startFrame" in args else None
+    ident = append_clip(draft, media["id"], position, include_audio=args.get("includeAudio", True),
+                        source_start=media["start"] + offset, length=length)
+    if "properties" in args:
+        _properties(draft, ident, args["properties"])
+    return ident
+
+
+def _edit(draft, root, name, args):
+    step = canvas(draft)["frameTicks"]
+    if name == "import_media":
+        return _media(_import(draft, root, args["path"]))
+    if name == "add_text":
+        ident = add_text(draft, args["text"], args.get("startFrame", 0) * step,
+                         args["durationFrames"] * step if "durationFrames" in args else 3 * SCALE)
+        _properties(draft, ident, {"text": args.get("style", {})})
+    elif name.startswith("add_"):
+        ident = _insert(draft, root, name, args)
+    else:
+        ident = args["clipId"]
+        _, item = _find(draft, ident)
+        clip = item["clip"]
+        if name == "remove_clip":
+            remove_clip(draft, ident)
+            return {"removedClipId": ident}
+        if name == "split_clip":
+            ident = split_clip(draft, ident, args["frame"] * step)
+        elif name == "move_clip":
+            edit_clip(draft, ident, args["startFrame"] * step, clip["start"], clip["duration"])
+        elif name == "trim_clip":
+            target = args["targetFrame"] * step
+            start, pos = clip["start"], item["position"]
+            if args["edge"] == "leading":
+                media = next(m for m in draft["media"] if m["id"] == clip["mediaID"])
+                if media.get("mediaKind") not in ("image", "text", "aiPlaceholder"):
+                    start += source_offset(clip, target - pos)
+                edit_clip(draft, ident, target, start, clip["duration"] + pos - target)
+            else:
+                edit_clip(draft, ident, pos, start, target - pos)
+        elif name == "set_clip_properties":
+            _properties(draft, ident, args["properties"])
+    return {"clipId": ident, "clip": _clip(*_find(draft, ident), canvas(draft)["frameTicks"])}
+
+
+def call(path: Path, name: str, args: dict):
+    if name not in TOOLS:
+        raise ValueError("未知工具")
+    _check(args, TOOLS[name]["inputSchema"])
+    if name == "search_tools":
+        query = args.get("query", "").casefold()
+        return {"names": [key for key, tool in TOOLS.items() if query in (key + tool["description"]).casefold()]}
+    project_id = str(uuid5(NAMESPACE_URL, path.as_uri())).upper()
+    current = revision(path)
+    if args.get("projectId", project_id) != project_id or args.get("expectedRevision", current) != current:
+        raise ValueError("草稿或版本已变化，请重新调用 get_project")
+    draft = load_draft(path)
+    if revision(path) != current:
+        raise ValueError("草稿已变化，请重新读取")
+    result = {"projectId": project_id, "revision": current, "projectPath": str(path)}
+    if name in READ:
+        return {**result, **_read(draft, name, args)}
+    if name == "batch_edit":
+        edits = []
+        for op in args["operations"]:
+            tool, values = op["name"], op["arguments"]
+            if tool not in EDIT or tool == "batch_edit":
+                raise ValueError("不能在批次中调用该工具")
+            _check(values, _object(*EDIT[tool][1:]))
+            edits.append(_edit(draft, path.parent, tool, values))
+        result["results"] = edits
+    else:
+        result.update(_edit(draft, path.parent, name, args))
+    with locked(path):
+        if revision(path) != current:
+            raise ValueError("提交时草稿已变化，请重新调用 get_project")
+        save_draft(draft, path)
+        result["revision"] = revision(path)
+    return result
+
+
+RESOURCE = {"uri": "okut://project", "name": "OKut", "mimeType": "application/json"}
+
+
+def run(path: Path):
+    path = path.resolve(strict=True)
+    if path.name.lower() != "okut.json" or not path.is_file():
+        raise ValueError("请指定已保存的 OKut.json")
+    initialized = False
+    version = None
+
+    def send(ident, **data):
+        print(json.dumps({"jsonrpc": "2.0", "id": ident, **data}), flush=True)
+
+    for line in getattr(sys.stdin, "buffer", sys.stdin):
+        try:
+            request = json.loads(line)
+        except (ValueError, RecursionError):
+            send(None, error={"code": -32700, "message": "Parse error"})
+            continue
+        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
+            send(None, error={"code": -32600, "message": "Invalid request"})
+            continue
+        method = request["method"]
+        if "id" not in request:
+            if method == "notifications/initialized" and version:
+                initialized = True
+            continue
+        ident = request["id"]
+        params = request.get("params", {})
+        try:
+            if not isinstance(params, dict):
+                raise ValueError("Invalid params")
+            if method == "initialize":
+                version = "2024-11-05" if params.get("protocolVersion") == "2024-11-05" else "2025-06-18"
+                result = {"protocolVersion": version, "capabilities": {"tools": {}, "resources": {}},
+                          "serverInfo": {"name": "OKut", "version": "2"},
+                          "instructions": "Read get_project first. Use projectId and the latest revision as expectedRevision. "
+                                          "Edits update the saved document. Linked audio/video edits stay synchronized."}
+            elif method == "ping":
+                result = {}
+            elif not initialized:
+                send(ident, error={"code": -32002, "message": "Server not initialized"})
+                continue
+            elif method == "tools/list":
+                result = {"tools": list(TOOLS.values())}
+            elif method == "tools/call":
+                data = call(path, params["name"], params.get("arguments", {}))
+                result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "isError": False}
+                if version != "2024-11-05":
+                    result["structuredContent"] = data
+            elif method == "resources/list":
+                result = {"resources": [RESOURCE]}
+            elif method == "resources/read" and params.get("uri") == RESOURCE["uri"]:
+                result = {"contents": [{**RESOURCE, "text": json.dumps(call(path, "get_project", {}), ensure_ascii=False)}]}
+            else:
+                send(ident, error={"code": -32601, "message": "Method not found"})
+                continue
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError) as exc:
+            if method != "tools/call":
+                send(ident, error={"code": -32602, "message": str(exc)})
+                continue
+            result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+        send(ident, result=result)
+    return 0
