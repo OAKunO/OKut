@@ -40,6 +40,17 @@ class EditingTests(unittest.TestCase):
         editing.close_gaps(self.draft)
         self.assertTrue(all(p["position"] == 0 for _, p in placements(self.draft)))
 
+    def test_move_linked_group_once_and_reject_collisions(self):
+        other = model.append_clip(self.draft, self.media["id"], 3 * SCALE, length=SCALE)
+        model.append_clip(self.draft, self.media["id"], 5 * SCALE, length=SCALE)
+        sound = _linked(self.draft, self.first)[1][1]["clip"]["id"]
+        selected = {self.first, sound, other}
+        editing.move_group(self.draft, selected, SCALE)
+        with self.assertRaises(ValueError):
+            editing.move_group(self.draft, selected, SCALE)
+        for track in self.draft["tracks"] + self.draft["audioTracks"]:
+            self.assertEqual([p["position"] for p in track["placements"]], [2*SCALE, 4*SCALE, 5*SCALE])
+
     def test_split_all_lanes_if_selection_is_elsewhere(self):
         model.add_text(self.draft, "字幕", SCALE, 2*SCALE)
         other = model.add_text(self.draft, "片尾", 4*SCALE, SCALE)

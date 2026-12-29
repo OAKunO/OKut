@@ -9,7 +9,8 @@ from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygon
 from PySide6.QtWidgets import QAbstractScrollArea
 
-from .draft import SCALE, canvas, duration
+from .draft import SCALE, canvas, duration, placements
+from .editing import linked_ids
 from .effects import source_offset, timeline_offset
 
 
@@ -26,6 +27,8 @@ class _Drag:
     action: str
     origin: int
     preview: tuple[int, int, int]
+    members: set
+    earliest: int
 
 
 class Timeline(QAbstractScrollArea):
@@ -33,6 +36,7 @@ class Timeline(QAbstractScrollArea):
     # Qt's int would overflow after just under ten hours at 60,000 ticks/s.
     seeked = Signal(object)
     edited = Signal(str, object, object, object)
+    moved = Signal(object, object)
 
     def __init__(self):
         super().__init__()
@@ -44,11 +48,13 @@ class Timeline(QAbstractScrollArea):
         self._rows = []
         self._frame = 2000
         self._drag = None
+        self._box_origin = self._box = None
         self.selection = set()
         self.snapping = False
         self._scrubbing = False
 
     def set_project(self, draft: dict, selected_id: str | None):
+        self._draft = draft
         self.selection = {selected_id} if selected_id else set()
         self._media = {m["id"]: m for m in draft["media"]}
         self._rows = [(t, TEXT if t.get("isTextTrack") else VIDEO) for t in draft["tracks"]]
@@ -58,6 +64,7 @@ class Timeline(QAbstractScrollArea):
         self._length = duration(draft)
         self._frame = canvas(draft)["frameTicks"]
         self._drag = None
+        self._box_origin = self._box = None
         self._update_scrollbars()
 
     def set_playhead(self, ticks: int):
@@ -137,9 +144,15 @@ class Timeline(QAbstractScrollArea):
             p.setRenderHint(QPainter.Antialiasing)
             self._draw_tracks(p, w, h)
             self._draw_ruler(p, w, h)
+            if self._box:
+                p.setPen(QColor("#275785"))
+                p.setBrush(QColor(39, 87, 133, 35))
+                p.drawRect(self._box)
 
     def _draw_tracks(self, p, w, h):
         numbers = Counter()
+        shift = self._drag.preview[0] - self._drag.item["position"] if self._drag else 0
+        offset = round(shift * self._zoom / SCALE)
         for i, (track, colors) in enumerate(self._rows):
             title, fill, ink = colors
             numbers[title] += 1
@@ -152,16 +165,18 @@ class Timeline(QAbstractScrollArea):
             label = "主轨" if track["isPrimary"] else f"{title} {numbers[title]}"
             p.drawText(QRect(0, y, HEADER, ROW), Qt.AlignCenter, label)
             items = track["placements"]
-            first = self._item_index(items, HEADER)
+            first = self._item_index(items, HEADER - max(0, offset))
             for j in range(max(0, first), len(items)):
                 item = items[j]
-                if self._x(item["position"]) >= w:
+                if self._x(item["position"]) >= w - min(0, offset):
                     break
                 clip = item["clip"]
                 if self._drag and self._drag.item is item:
                     position, _, length = self._drag.preview
                 else:
                     position, length = item["position"], clip["duration"]
+                    if self._drag and clip["id"] in self._drag.members:
+                        position += shift
                 left = self._x(position)
                 right = max(left + 1, self._x(position + length))
                 rect = QRect(max(HEADER, left), y + 4, min(w, right) - max(HEADER, left), ROW - 8)
@@ -255,7 +270,24 @@ class Timeline(QAbstractScrollArea):
                 if source_offset(clip, length) > available:
                     length -= 1
             return pos, start, length
-        return max(0, pos + delta), start, length
+        return pos + max(-self._drag.earliest, delta), start, length
+
+    def _select_box(self, point):
+        if not self._box and (point - self._box_origin).manhattanLength() < 4:
+            return
+        point = QPoint(max(HEADER, point.x()), max(RULER, point.y()))
+        box = self._box = QRect(self._box_origin, point).normalized()
+        self.selection = self._box_base.copy()
+        for i, (track, _) in enumerate(self._rows):
+            y = RULER + ROW * i - self.verticalScrollBar().value()
+            if y + ROW - 4 <= box.top() or y + 4 > box.bottom():
+                continue
+            for item in track["placements"]:
+                if self._x(item["position"]) > box.right():
+                    break
+                if self._x(item["position"] + item["clip"]["duration"]) > box.left():
+                    self.selection.add(item["clip"]["id"])
+        self.viewport().update()
 
     def _seek(self, x):
         self.seeked.emit(min(self._length, max(0, self._magnet(self._ticks(x)))))
@@ -273,10 +305,17 @@ class Timeline(QAbstractScrollArea):
                 self.selected.emit(ident if ident in self.selection else next(iter(self.selection), ""))
                 self.viewport().update()
                 return
-            self.selection = {ident}
+            if action != "move" or ident not in self.selection:
+                self.selection = {ident}
             self.selected.emit(ident)
-            self._drag = _Drag(item, action, point.x(), (item["position"], clip["start"], clip["duration"]))
+            members = linked_ids(self._draft, self.selection) if action == "move" else {ident}
+            earliest = min(p["position"] for _, p in placements(self._draft) if p["clip"]["id"] in members)
+            self._drag = _Drag(item, action, point.x(), (item["position"], clip["start"], clip["duration"]),
+                               members, earliest)
             self.viewport().update()
+        elif point.y() >= RULER:
+            self._box_origin = point
+            self._box_base = self.selection if event.modifiers() & Qt.ControlModifier else set()
         else:
             self._scrubbing = True
             self._seek(point.x())
@@ -286,6 +325,8 @@ class Timeline(QAbstractScrollArea):
         if self._drag:
             self._drag.preview = self._edit(point.x())
             self.viewport().update()
+        elif self._box_origin is not None:
+            self._select_box(point)
         elif self._scrubbing:
             self._seek(point.x())
         else:
@@ -295,11 +336,31 @@ class Timeline(QAbstractScrollArea):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._scrubbing = False
+            if self._box_origin is not None:
+                point = event.position().toPoint()
+                self._select_box(point)
+                if self._box:
+                    first = next((p["clip"]["id"] for _, p in placements(self._draft)
+                                  if p["clip"]["id"] in self.selection), "")
+                    self.selected.emit(first)
+                else:
+                    self._seek(point.x())
+                self._box_origin = self._box = None
+                self.viewport().update()
             if self._drag:
                 item = self._drag.item
-                result = self._edit(event.position().toPoint().x())
+                x = event.position().toPoint().x()
+                clicked = x == self._drag.origin
+                result = self._edit(x)
                 self._drag = None
                 self.viewport().update()
                 clip = item["clip"]
                 if result != (item["position"], clip["start"], clip["duration"]):
-                    self.edited.emit(clip["id"], *result)
+                    if len(self.selection) > 1:
+                        selected = self.selection
+                        self.moved.emit(selected, result[0] - item["position"])
+                        self.selection = selected  # Editor refresh resets selection.
+                    else:
+                        self.edited.emit(clip["id"], *result)
+                elif clicked:
+                    self.selection = {clip["id"]}

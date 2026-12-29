@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (
 
 from .render import probe
 
-EXTENSIONS = "mp4 mov m4v mkv webm avi mp3 wav aac m4a ogg flac png jpg jpeg bmp webp".split()
+EXTENSIONS = ("mp4 mov m4v mkv webm avi mpg mpeg mts m2ts wmv gif "
+              "mp3 wav wave aac m4a ogg flac aif aiff ac3 png jpg jpeg bmp webp tif tiff").split()
 MEDIA = "素材 (" + " ".join("*." + ext for ext in EXTENSIONS) + ")"
 
 
@@ -25,7 +26,8 @@ def sources(paths):
             if "OKut.json" in files:
                 dirs.clear()
                 continue
-            dirs[:] = sorted(d for d in dirs if d != "AI工作区" and not d.startswith("."))
+            dirs[:] = sorted(d for d in dirs if d != "AI工作区" and not d.startswith(".")
+                             and not (root / d).is_junction())
             for name in sorted(files):
                 file = root / name
                 if not file.is_symlink() and file.suffix.lower()[1:] in EXTENSIONS:

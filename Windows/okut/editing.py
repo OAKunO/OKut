@@ -30,6 +30,35 @@ def remove(draft, ids):
             model.remove_clip(draft, ident)
 
 
+def linked_ids(draft, ids):
+    selected = {p["clip"]["id"] for ident in ids for _, p in _linked(draft, ident)}
+    return selected | {p["clip"]["id"] for _, p in placements(draft)
+                       if p["clip"].get("soundOwnerID") in selected}
+
+
+def move_group(draft, ids, delta):
+    selected = linked_ids(draft, ids)
+    changes = []
+    # Check the final layout first. Adjacent clips can move into each other's old positions.
+    for track in draft["tracks"] + draft["audioTracks"]:
+        layout = []
+        for item in track["placements"]:
+            pos = item["position"] + (delta if item["clip"]["id"] in selected else 0)
+            model._validate_range(pos, item["clip"]["duration"])
+            layout.append((pos, item))
+        layout.sort(key=lambda entry: entry[0])
+        end = 0
+        for pos, item in layout:
+            if pos < end:
+                raise ValueError("片段或关联音视频与同轨片段重叠")
+            end = pos + item["clip"]["duration"]
+        changes.append((track, layout))
+    for track, layout in changes:
+        for pos, item in layout:
+            item["position"] = pos
+        track["placements"] = [item for _, item in layout]
+
+
 def toggle_link(draft, ident):
     group = _linked(draft, ident)
     track, item = group[0]
@@ -71,7 +100,7 @@ def close_gaps(draft):
 def copy_clips(draft, ids):
     if not ids:
         raise ValueError("请先选择片段。")
-    selected = {p["clip"]["id"] for ident in ids for _, p in _linked(draft, ident)}
+    selected = linked_ids(draft, ids)
     tracks, media = [], set()
     for track in draft["tracks"] + draft["audioTracks"]:
         items = [p for p in track["placements"] if p["clip"]["id"] in selected]
@@ -122,6 +151,7 @@ def paste(draft, contents, position, root):
             draft["media"].append(asset)
     existing = {t["id"]: t for t in draft["tracks"] + draft["audioTracks"]}
     mapping, links, first = {}, {}, None
+    clip_ids = {p["clip"]["id"]: _id() for _, p in placements(source)}
     lanes = [t for t in source["tracks"] + source["audioTracks"] if t["placements"]]
     # Reuse free lanes without reversing the stack or inserting into occupied clips.
     rank = 0
@@ -144,7 +174,10 @@ def paste(draft, contents, position, root):
         for item in lane["placements"]:
             clip = item["clip"]
             item["position"] += position
-            clip["id"] = _id()
+            clip["id"] = clip_ids[clip["id"]]
+            owner = clip.pop("soundOwnerID", None)
+            if owner in clip_ids:
+                clip["soundOwnerID"] = clip_ids[owner]
             if "audioVideoLink" in clip:
                 clip["audioVideoLink"] = links.setdefault(clip["audioVideoLink"], _id())
             model._insert(target, item)
@@ -203,6 +236,7 @@ def unpack(draft, ident, root):
 def attach(editor):
     editor.edit_menu = menu = editor.menuBar().addMenu("编辑")
     timeline = editor.timeline
+    timeline.moved.connect(lambda ids, delta: editor.change(move_group, ids, delta))
     clipboard = None
 
     def copy():

@@ -90,6 +90,34 @@ class EditorTests(unittest.TestCase):
         self.assertIn("更新", str(self.messages[0]))
         self.assertIn("MCP", json.dumps(draft.load_draft(path)))
 
+    def test_sound_library_search_and_relink(self):
+        import wave
+        path = self.root / "开场.wav"
+        with wave.open(str(path), "wb") as f:
+            f.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+            f.writeframes(bytes(9600))
+        window = self.window
+        window.import_media([path], sounds=True)
+        self.assertFalse(window.total)
+        self.assertEqual(window.category.currentText(), "音效")
+        self.assertEqual(window.draft["soundEffectIDs"], [window.draft["media"][0]["id"]])
+        window.search.setText("无结果")
+        self.assertIsNone(window.library.currentItem())
+        window.place()
+        self.assertFalse(window.total)
+        window.search.setText("开场")
+        window.place()
+        self.assertEqual(window.total, 6000)
+        window.import_media([FIXTURE])
+        self.assertEqual(window.category.currentText(), "全部")
+        info = probe(FIXTURE)
+        info["canvas"]["width"] += 2
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(FIXTURE), "")), \
+             patch("okut.editor.probe", return_value=info):
+            window.relink()
+        self.assertEqual(window.draft["media"][-1]["canvas"], info["canvas"])
+        self.assertFalse(self.messages)
+
     def test_invalid_operation_does_not_modify_history(self):
         self.window.change(draft.add_text, "字幕", 0, 60000)
         self.window.inspector.text.setPlainText("")

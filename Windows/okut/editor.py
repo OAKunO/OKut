@@ -7,7 +7,7 @@ from urllib.parse import unquote
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QListWidget,
+    QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSlider, QSplitter,
     QVBoxLayout, QWidget,
 )
@@ -122,10 +122,20 @@ class Editor(QMainWindow):
         left.addLayout(row)
         button(row, "＋  导入素材", self.import_dialog, "Ctrl+I", True)
         button(row, "导入文件夹", self.import_folder)
+        row = QHBoxLayout()
+        left.addLayout(row)
+        self.category = QComboBox()
+        self.category.addItems(["全部", "视频", "图片", "音频", "音效", "AI 视频", "离线"])
+        self.search = QLineEdit(placeholderText="搜索文件或文件夹")
+        self.search.setClearButtonEnabled(True)
+        row.addWidget(self.category)
+        row.addWidget(self.search, 1)
         self.library = QListWidget()
         self.library.setWordWrap(True)
         self.library.setTextElideMode(Qt.ElideMiddle)
         self.library.itemDoubleClicked.connect(lambda _: self.place())
+        self.category.currentIndexChanged.connect(self.filter_library)
+        self.search.textChanged.connect(self.filter_library)
         left.addWidget(self.library)
         row = QHBoxLayout()
         left.addLayout(row)
@@ -144,6 +154,7 @@ class Editor(QMainWindow):
         self.play = button(tools, "播放", self.toggle, "Space", True)
         self.preview.playing.connect(self.playback_changed)
         self.preview.moved.connect(self.move)
+        self.preview.transformed.connect(self.change)
         self.preview.error.connect(self.warning)
         button(tools, "上一帧", lambda: self.step(-1), "Left")
         button(tools, "下一帧", lambda: self.step(1), "Right")
@@ -185,14 +196,16 @@ class Editor(QMainWindow):
         vertical.setChildrenCollapsible(False)
         editing.attach(self)
         ai = self.menuBar().addMenu("AI 与音效")
+        ai.addAction("导入音效", self.import_sounds)
         for name, method in [("剪辑助手", "chat"), ("管理 AI 片段", "manage"), ("生成 AI 视频", "generate"),
-                             ("添加音效", "sound"), ("模型配置", "settings")]:
+                             ("合成音效", "sound"), ("模型配置", "settings")]:
             ai.addAction(name, lambda checked=False, key=method: self.ai(key))
         self.recent = self.menuBar().addMenu("最近打开")
         self.recent.aboutToShow.connect(self._recent)
         self.menuBar().addAction("快捷键", self.shortcuts)
         speech = self.menuBar().addMenu("口播与字幕")
         for label, name in [("识别字幕", "transcribe"), ("智能剪口播", "speech_cut"),
+                            ("统一字幕样式", "apply_caption_style"),
                             ("导入 SRT", "import_srt"), ("导出 SRT", "export_srt")]:
             speech.addAction(label, lambda checked=False, key=name: self.speech(key))
         output = self.menuBar().addMenu("导出")
@@ -218,6 +231,8 @@ class Editor(QMainWindow):
         self.selected = None
         self.ticks = 0
         self.past, self.future = [], []
+        self.category.setCurrentIndex(0)
+        self.search.clear()
         self.refresh()
 
     def _title(self):
@@ -240,6 +255,7 @@ class Editor(QMainWindow):
         current = self.library.currentRow()
         self.library.clear()
         self.media = {}
+        sounds = set(self.draft.get("soundEffectIDs", []))
         for media in self.draft["media"]:
             if media.get("mediaKind") in ("text", "aiPlaceholder") or not media.get("url"):
                 continue
@@ -251,11 +267,17 @@ class Editor(QMainWindow):
             source = unquote(media["url"])
             name = source.rsplit("/", 1)[-1]
             kind = {"audio": "音频", "image": "图片", "video": "视频"}[media.get("mediaKind", "video")]
+            if media["id"] in sounds:
+                kind = "音效"
+            elif media.get("aiSegmentNumber") or media.get("aiLibraryRole") == "savedOutput":
+                kind = "AI 视频"
             item = QListWidgetItem(f"{kind if present else '离线'}   {name}\n{timecode(media['duration'])}")
             item.setToolTip(source)
             item.setData(Qt.UserRole, media["id"])
+            item.setData(Qt.UserRole + 1, (kind, present))
             self.library.addItem(item)
         self.library.setCurrentRow(max(0, current))
+        self.filter_library()
         if not find_clip(self.draft, self.selected)[1]:
             self.selected = None
         self.timeline.set_project(self.draft, self.selected)
@@ -265,6 +287,7 @@ class Editor(QMainWindow):
 
     def select(self, clip_id):
         self.selected = clip_id
+        self.preview.select(clip_id)
         self.inspector.select(self.draft, clip_id)
         self.split.setEnabled(bool(self.total))
         for control in (self.remove, self.effects):
@@ -411,6 +434,20 @@ class Editor(QMainWindow):
             self.was_maximized = self.isMaximized()
             self.showFullScreen()
 
+    def filter_library(self):
+        query, key = self.search.text().strip().casefold(), self.category.currentText()
+        first = -1
+        for i in range(self.library.count()):
+            item = self.library.item(i)
+            category, present = item.data(Qt.UserRole + 1)
+            visible = (key in ("全部", category) or (key == "离线" and not present))
+            item.setHidden(not visible or query not in item.toolTip().casefold())
+            if first == -1 and not item.isHidden():
+                first = i
+        current = self.library.currentItem()
+        if current is None or current.isHidden():
+            self.library.setCurrentRow(first)
+
     def source_preview(self):
         item = self.library.currentItem()
         if item:
@@ -431,7 +468,13 @@ class Editor(QMainWindow):
         if paths:
             self.import_media([Path(p) for p in paths])
 
-    def import_media(self, paths, place=False):
+    def import_sounds(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "导入音效", str(self.root),
+                                                 "音效 (*.wav *.mp3 *.aac *.m4a *.flac *.ogg *.aif *.aiff)")
+        if paths:
+            self.import_media([Path(p) for p in paths], sounds=True)
+
+    def import_media(self, paths, place=False, sounds=False):
         files = inspect_media(self, paths)
         if not files:
             return
@@ -440,14 +483,20 @@ class Editor(QMainWindow):
             clip = None
             first_import = not draft["media"]
             for path, info in files:
+                if sounds and info["mediaKind"] != "audio":
+                    raise ValueError("音效库仅接受音频文件。")
                 media = model.add_media(draft, path, info)
-                if place or (first_import and not clip):
+                if sounds:
+                    draft.setdefault("soundEffectIDs", []).append(media["id"])
+                elif place or (first_import and not clip):
                     clip = model.append_clip(draft, media["id"], self.snap() if place else None)
             return clip
 
         current = self.library.count()
         self.change(add)
         if self.library.count() > current:
+            self.search.clear()
+            self.category.setCurrentText("音效" if sounds else "全部")
             self.library.setCurrentRow(current)
 
     def dragEnterEvent(self, event):
@@ -539,7 +588,7 @@ class Editor(QMainWindow):
 
     def speech(self, action):
         from . import speech
-        args = [self.selected] if action in ("transcribe", "speech_cut") else []
+        args = [self.selected] if action in ("transcribe", "speech_cut", "apply_caption_style") else []
         self.change(lambda d: getattr(speech, action)(self, d, self.root, *args))
 
     def record(self, screen):

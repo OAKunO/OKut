@@ -128,6 +128,8 @@ def _validate_clip(track, clip, media):
     _validate_source(media, clip["start"], clip.get("speed", {}).get("sourceDuration", clip["duration"]))
     if "audioVideoLink" in clip:
         UUID(clip["audioVideoLink"])
+    if "soundOwnerID" in clip:
+        UUID(clip["soundOwnerID"])
     if kind == "text":
         style = clip["textStyle"]
         _require(isinstance(style["content"], str) and isinstance(style["fontFamily"], str)
@@ -173,6 +175,9 @@ def _validate(draft, root):
         elif kind not in ("text", "aiPlaceholder"):
             _file_path(media)
         sources[media["id"]] = media
+    _require(isinstance(draft.get("soundEffectIDs", []), list), "音效库无效")
+    for ident in draft.get("soundEffectIDs", []):
+        UUID(ident)
     _require(isinstance(draft["tracks"], list) and isinstance(draft["audioTracks"], list),
              "仅支持含独立音轨的 OKut 草稿")
     _require(sum(t["isPrimary"] is True for t in draft["tracks"]) == 1, "草稿需要一条主视频轨")
@@ -345,6 +350,12 @@ def _linked(draft, clip_id):
 def edit_clip(draft, clip_id, position, start, duration):
     group = _linked(draft, clip_id)
     _validate_range(position, duration)
+    item = group[0][1]
+    if (position != item["position"] and start == item["clip"]["start"]
+            and duration == item["clip"]["duration"]):
+        from .editing import move_group
+        move_group(draft, {clip_id}, position - item["position"])
+        return
     from .effects import slice_clip, timeline_offset
     _require(all(_free(t, position, duration, p) for t, p in group), "片段或关联音视频与同轨片段重叠")
     changes = []
@@ -380,6 +391,11 @@ def split_clip(draft, clip_id, position) -> str:
         right = deepcopy(item)
         right["position"] = position
         right["clip"]["id"] = right_id if item["clip"]["id"] == clip_id else _id()
+        if "sourceVideoTrackID" not in track:
+            for lane in draft["audioTracks"]:
+                for cue in lane["placements"]:
+                    if cue["position"] >= position and cue["clip"].get("soundOwnerID") == item["clip"]["id"]:
+                        cue["clip"]["soundOwnerID"] = right["clip"]["id"]
         slice_clip(right["clip"], offset, right["clip"]["duration"] - offset, still)
         slice_clip(item["clip"], 0, offset, still)
         _insert(track, right)

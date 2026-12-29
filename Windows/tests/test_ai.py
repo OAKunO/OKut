@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QInputDialog, QWidget
 
-from okut import ai, segments
+from okut import ai, editing, segments
 from okut.draft import SCALE, add_media, add_text, append_clip, canvas, load_draft, new_draft, save_draft
 
 
@@ -86,6 +86,13 @@ class AITests(unittest.TestCase):
         self.assertEqual(segments.get(result, selected)["number"], previous["number"])
         cue, = result["audioTracks"][0]["placements"]
         self.assertEqual(cue["clip"]["soundOwnerID"], selected)
+        contents = editing.copy_clips(result, {selected})
+        duplicate = editing.paste(result, contents, 2*SCALE, self.root)
+        editing.move_group(result, {duplicate}, SCALE)
+        copied_cue = result["audioTracks"][0]["placements"][-1]
+        self.assertEqual(copied_cue["clip"]["soundOwnerID"], duplicate)
+        self.assertEqual(copied_cue["position"], 3*SCALE + 5*2000)
+        segments.remove(result, duplicate)
         save_draft(result, path)
         segments.remove(result, selected)
         self.assertFalse(result["audioTracks"])

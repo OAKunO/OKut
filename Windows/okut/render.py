@@ -32,11 +32,11 @@ def _source(path: Path) -> list[str]:
         raise ValueError(f"找不到素材「{path.name}」。")
     # No network protocols, playlists, concat scripts or image sequence patterns.
     options = ["-protocol_whitelist", "file"]
-    if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
+    if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}:
         options += ["-f", "image2", "-pattern_type", "none"]
     else:
         options += ["-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,"
-                    "flv,asf,mp3,wav,aac,flac,ogg,aiff,ac3"]
+                    "flv,asf,gif,mp3,wav,aac,flac,ogg,aiff,ac3"]
     return [*options, "-i", str(path.absolute())]
 
 

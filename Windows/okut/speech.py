@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QVBoxLayout,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout,
 )
 
 from .draft import SCALE, _id, _linked, _track, add_text, canvas, duration, placements
@@ -30,6 +30,7 @@ class Cue:
     end: int
     text: str
     keep: bool = True
+    spoken: str | None = None
 
 
 def _stamp(ticks):
@@ -69,8 +70,33 @@ def import_srt(parent, draft, root):
     first = None
     for cue in _read_srt(parent, root):
         clip = add_text(draft, cue.text, cue.start, cue.end - cue.start)
+        # SRT has line timing, not word timing. Keep a single unit per imported line.
+        unit = dict(characterOffset=0, display=cue.text, start=0, end=cue.end - cue.start,
+                    sourceStart=cue.start, sourceEnd=cue.end)
+        style = draft["tracks"][0]["placements"][-1]["clip"]["textStyle"]
+        style["captionTiming"] = dict(text=cue.text, estimated=True, units=[unit])
         first = first or clip
     return first
+
+
+def apply_caption_style(parent, draft, root, clip_id=None):
+    styles = {p["clip"]["id"]: p["clip"]["textStyle"] for t, p in placements(draft) if t.get("isTextTrack")}
+    if clip_id not in styles:
+        raise ValueError("请先选中用作样式模板的字幕或文字片段。")
+    targets = [s for key, s in styles.items() if key != clip_id and s.get("captionTiming") is not None]
+    if not targets:
+        raise ValueError("没有其他识别生成或从 SRT 导入的字幕。")
+    message = f"将所选文字的字体、字号、阴影、透明度和位置应用到 {len(targets)} 条字幕？文字和时间保持不变。"
+    if QMessageBox.question(parent, "统一字幕样式", message) != QMessageBox.Yes:
+        return
+    source = styles[clip_id]
+    for target in targets:
+        for key in ("fontFamily", "fontSize", "shadow", "shadowAmount", "boldEnabled",
+                    "boldAmount", "opacityAmount", "placement"):
+            if key in source:
+                target[key] = deepcopy(source[key])
+            else:
+                target.pop(key, None)
 
 
 def export_srt(parent, draft, root):
@@ -193,7 +219,7 @@ def _captions(draft, cues, ranges, origin, source=None, by_line=False):
             local = replace(cue, start=offset + cue.start - a, end=offset + min(cue.end, b) - a)
             if (not phrase or by_line or len(phrase) >= 18
                     or local.start - phrase[-1][0].end >= SCALE * .7
-                    or phrase[-1][0].text.rstrip().endswith(tuple("，。！？、：；,;.!?"))):
+                    or phrase[-1][0].text.rstrip().rstrip("”’」』）】》").endswith(tuple("，。！？、：；,;.!?"))):
                 phrase = []
                 phrases.append(phrase)
             phrase.append((local, cue))
@@ -228,6 +254,8 @@ def _captions(draft, cues, ranges, origin, source=None, by_line=False):
             units.append({"characterOffset": len(text), "display": local.text,
                           "sourceStart": source_time(original.start), "sourceEnd": source_time(original.end),
                           "start": local.start - start, "end": local.end - start})
+            if original.spoken:
+                units[-1]["spoken"] = original.spoken
             text += local.text
         add_text(draft, text.rstrip(), start, end - start)
         clip = draft["tracks"][0]["placements"][-1]["clip"]
@@ -315,20 +343,27 @@ def _options(parent, selected, cut):
     return single.isChecked(), action == 2, Path(python), Path(model), hints.text().strip()
 
 
-def _match_reference(texts, reference):
-    """Ignore formatting and prefer the last complete take when words repeat."""
-    def normalize(text):
-        return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+def _normalize(text):
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
 
-    parts = [normalize(text) for text in texts]
-    transcript, manuscript = "".join(parts), normalize(reference)
+
+def _alignment(texts, reference):
+    """Ignore formatting and prefer the last complete take when words repeat."""
+    parts = [_normalize(text) for text in texts]
+    transcript, manuscript = "".join(parts), _normalize(reference)
     if not manuscript:
         raise ValueError("请先粘贴参考稿。")
     matcher = SequenceMatcher(None, transcript[::-1], manuscript[::-1], autojunk=len(manuscript) > 10000)
-    marks = bytearray(len(transcript))
-    for a, _, n in matcher.get_matching_blocks():
+    positions = [-1] * len(transcript)
+    for a, b, n in matcher.get_matching_blocks():
         end = len(transcript) - a
-        marks[end-n:end] = bytes([1]) * n
+        positions[end-n:end] = range(len(manuscript) - b - n, len(manuscript) - b)
+    return parts, positions, len(manuscript)
+
+
+def _match_reference(texts, reference):
+    parts, positions, total = _alignment(texts, reference)
+    marks = bytearray(i >= 0 for i in positions)
     selected, offset = set(), 0
     for i, part in enumerate(parts):
         if part and sum(marks[offset:offset+len(part)]) * 2 >= len(part):
@@ -336,7 +371,34 @@ def _match_reference(texts, reference):
         offset += len(part)
     if not selected:
         raise ValueError("没有找到匹配的口播，保留原勾选。")
-    return selected, sum(marks), len(manuscript)
+    return selected, sum(marks), total
+
+
+def _correct_reference(texts, reference):
+    """Copy manuscript spelling and punctuation only across fully matched timed units."""
+    reference = reference.strip()
+    parts, positions, total = _alignment(texts, reference)
+    starts = []
+    for i, char in enumerate(reference):
+        # Keep opening quotes with the next word and closing punctuation with the last.
+        start = i
+        while start and unicodedata.category(reference[start - 1]) in ("Ps", "Pi"):
+            start -= 1
+        starts.extend([start] * len(_normalize(char)))
+    if len(starts) != total:
+        raise ValueError("参考稿含无法逐字对齐的组合字符，请手动校对。")
+    starts[0] = 0
+    starts.append(len(reference))
+    corrected = list(texts)
+    offset = 0
+    for i, part in enumerate(parts):
+        span = positions[offset:offset + len(part)]
+        offset += len(part)
+        if span and span[0] >= 0 and span[-1] - span[0] == len(span) - 1 and -1 not in span:
+            text = reference[starts[span[0]]:starts[span[-1] + 1]]
+            if _normalize(text) == part:
+                corrected[i] = text
+    return corrected
 
 
 def _review(parent, cues, cut, by_line, manuscript="", preselect=False):
@@ -350,8 +412,10 @@ def _review(parent, cues, cut, by_line, manuscript="", preselect=False):
     box.addWidget(reference)
     row = QHBoxLayout()
     match = QPushButton("按参考稿选句" if by_line else "按参考稿选字")
-    status = QLabel("本地匹配不改写原文，请核对保留范围。")
+    correct = QPushButton("按稿校正字幕")
+    status = QLabel("选字只调整勾选。校正会同步匹配文字的大小写和标点。")
     row.addWidget(match)
+    row.addWidget(correct)
     row.addWidget(status, 1)
     box.addLayout(row)
     box.addWidget(QLabel("勾选要保留的内容，双击改字。按住 Shift 连选，鼠标悬停查看时间。"))
@@ -381,6 +445,22 @@ def _review(parent, cues, cut, by_line, manuscript="", preselect=False):
         status.setText(f"匹配参考稿 {count} / {total} 字，请核对保留范围。")
 
     match.clicked.connect(align)
+
+    def proofread():
+        items = [grid.item(i) for i in range(grid.count()) if grid.item(i).checkState() == Qt.Checked]
+        try:
+            texts = _correct_reference([item.text() for item in items], reference.toPlainText())
+        except ValueError as error:
+            status.setText(str(error))
+            return
+        changed = 0
+        for item, text in zip(items, texts):
+            if item.text() != text:
+                item.setText(text)
+                changed += 1
+        status.setText(f"已校正 {changed} 处，时间不变。请核对后应用。")
+
+    correct.clicked.connect(proofread)
     if preselect:
         align()
     tools = QHBoxLayout()
@@ -409,6 +489,8 @@ def _review(parent, cues, cut, by_line, manuscript="", preselect=False):
     if not dialog.exec():
         return None
     for i, cue in enumerate(cues):
+        if cue.text != grid.item(i).text():
+            cue.spoken = cue.text
         cue.text = grid.item(i).text()
         cue.keep = grid.item(i).checkState() == Qt.Checked and bool(cue.text.strip())
     return trim.isChecked(), titles.isChecked(), reference.toPlainText().strip()

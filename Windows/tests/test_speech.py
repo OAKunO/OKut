@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
 
 from okut import speech
 from okut.draft import (
@@ -106,6 +106,55 @@ class SpeechTests(unittest.TestCase):
         self.assertEqual(speech._match_reference(["错误", "一句台词", "另一句"], "一句台词"), ({1}, 4, 4))
         with self.assertRaises(ValueError):
             speech._match_reference(texts, "不相干")
+
+    def test_correct_checked_transcript_preserves_source_clock(self):
+        cues = [speech.Cue(0, 6000, "你"), speech.Cue(6000, 12000, "好。"), speech.Cue(21000, 33000, "ＯＫｕｔ")]
+
+        def apply(dialog):
+            next(b for b in dialog.findChildren(QPushButton) if b.text() == "按稿校正字幕").click()
+            return QDialog.Accepted
+
+        with patch.object(QDialog, "exec", apply):
+            speech._review(None, cues, False, False, "“你好！”OKut。")
+        self.assertEqual([c.text for c in cues], ["“你", "好！”", "OKut。"])
+        source = self.draft["audioTracks"][0]["placements"][0]["clip"].copy()
+        source["start"] = SCALE
+        speech._captions(self.draft, cues, [(0, SCALE)], SCALE, source)
+        titles = self.draft["tracks"][0]["placements"]
+        self.assertEqual([p["clip"]["textStyle"]["content"] for p in titles], ["“你好！”", "OKut。"])
+        timing = titles[1]["clip"]["textStyle"]["captionTiming"]
+        unit = timing["units"][0]
+        self.assertEqual(unit["spoken"], "ＯＫｕｔ")
+        self.assertEqual((unit["sourceStart"], unit["sourceEnd"]), (81000, 93000))
+        self.assertEqual(titles[1]["position"] + unit["start"], 81000)
+        self.assertEqual(timing["audioClipID"], source["id"])
+
+    def test_correct_only_complete_matches(self):
+        self.assertEqual(speech._correct_reference(["你好。", "你好", "原声"], "你好！原稿"),
+                         ["你好。", "你好！", "原声"])
+        self.assertEqual(speech._correct_reference(["你好"], "你说好。"), ["你好"])
+        with self.assertRaises(ValueError):
+            speech._correct_reference(["你好"], "。")
+
+    def test_apply_style_only_to_timed_captions(self):
+        with patch.object(speech, "_read_srt", return_value=speech._parse_srt(SRT)):
+            first = speech.import_srt(None, self.draft, self.root)
+        captions = [p["clip"]["textStyle"] for p in self.draft["tracks"][0]["placements"]]
+        captions[0]["fontSize"] = 52
+        captions[1].update(boldEnabled=True, extra=42)
+        timing = deepcopy(captions[1]["captionTiming"])
+        add_text(self.draft, "标题", 0, SCALE)
+        title = self.draft["tracks"][0]["placements"][0]["clip"]["textStyle"]
+        original = deepcopy(title)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            speech.apply_caption_style(None, self.draft, self.root, first)
+        self.assertEqual([s["fontSize"] for s in captions], [52, 52, 52])
+        self.assertNotIn("boldEnabled", captions[1])
+        self.assertEqual(captions[1]["extra"], 42)
+        self.assertEqual(captions[1]["captionTiming"], timing)
+        self.assertEqual(captions[1]["content"], "第二句\n另一行")
+        self.assertIsNot(captions[0]["placement"], captions[1]["placement"])
+        self.assertEqual(title, original)
 
     def test_pcm_and_external_worker_contract(self):
         # Exercise FFmpeg and QProcess without downloading a model or requiring torch.

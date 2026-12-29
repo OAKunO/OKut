@@ -46,6 +46,25 @@ class TimelineTests(unittest.TestCase):
             QTest.mouseRelease(self.view, Qt.LeftButton, pos=end)
             self.assertEqual(edits.pop(), (self.clip, *expected))
 
+    def test_box_select_and_move_clamps_earliest_clip(self):
+        second = add_text(self.draft, "片尾", 4 * SCALE, SCALE)
+        self.timeline.set_project(self.draft, None)
+        moves = []
+        self.timeline.moved.connect(lambda *args: moves.append(args))
+        y = RULER + ROW // 2
+        anchor = QPoint(HEADER + 450, y)
+        QTest.mousePress(self.view, Qt.LeftButton, pos=QPoint(HEADER + 50, y + ROW))
+        QTest.mouseMove(self.view, anchor)
+        QTest.mouseRelease(self.view, Qt.LeftButton, pos=anchor)
+        self.assertEqual(self.timeline.selection, {self.clip, second})
+        target = anchor - QPoint(200, 0)
+        QTest.mousePress(self.view, Qt.LeftButton, pos=anchor)
+        QTest.mouseMove(self.view, target)
+        self.assertFalse(moves)
+        QTest.mouseRelease(self.view, Qt.LeftButton, pos=target)
+        self.assertEqual(moves, [({self.clip, second}, -SCALE)])
+        self.assertEqual(self.timeline.selection, {self.clip, second})
+
     def test_seek_scrolled_ruler(self):
         seeks = []
         self.timeline.seeked.connect(seeks.append)

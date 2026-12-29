@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import segments
-from .draft import SCALE, add_media, append_clip, canvas, duration, placements
+from .draft import SCALE, add_media, append_clip, canvas, duration, media_path, placements
 from .effects import picture_defaults
 from .inspector import find_clip
 from .preview import render_movie
@@ -227,6 +227,9 @@ def generate(parent, draft, root, selected, ticks, shot=None):
     form.addRow("提示词", prompt)
     reference = QCheckBox("同时提供该范围的画面、原声和字幕")
     form.addRow(reference)
+    library = QCheckBox("允许本机 Codex 读取当前草稿的音效文件和路径")
+    if draft.get("soundEffectIDs"):
+        form.addRow(library)
     form.addRow(QLabel("本机 Codex 可在临时工作区运行命令。请检查提示词和素材授权。"))
     if not _accept(form, dialog):
         return
@@ -240,6 +243,11 @@ def generate(parent, draft, root, selected, ticks, shot=None):
     with TemporaryDirectory() as folder:
         job = Path(folder)
         flags = ["--no-reference"]
+        if library.isChecked():
+            sounds = set(draft.get("soundEffectIDs", []))
+            paths = [str(media_path(m, root)) for m in draft["media"]
+                     if m["id"] in sounds and m.get("mediaKind") == "audio"]
+            (job / "sound-library.json").write_text(json.dumps(paths, ensure_ascii=False), "utf-8")
         if reference.isChecked():
             if brief["mode"] == "codexTask" or a * step >= duration(draft):
                 raise ValueError("参考画面只适用于已有时间线范围内的直接生成和绿幕模式。")
